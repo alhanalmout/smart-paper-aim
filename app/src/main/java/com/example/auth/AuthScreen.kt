@@ -28,6 +28,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,22 +58,29 @@ import com.example.ui.theme.ScannerTealBright
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
+    configurationWarning: String? = null,
+    onOpenOfflineMonitor: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val hasWebClientId = remember(context) { resolveDefaultWebClientId(context) != null }
+    val effectiveWarning = configurationWarning
+        ?: if (!hasWebClientId) MISSING_WEB_CLIENT_ID_MESSAGE else null
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            scope = scope,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {}
-        )
+    LaunchedEffect(effectiveWarning) {
+        if (effectiveWarning == null) {
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                scope = scope,
+                onAuthSuccess = onAuthSuccess,
+                onUnauthenticated = {}
+            )
+        }
     }
 
     Box(
@@ -175,14 +183,17 @@ fun AuthScreen(
                 }
             }
 
-            if (!errorMessage.isNullOrBlank()) {
+            val displayedError = errorMessage ?: effectiveWarning
+            if (!displayedError.isNullOrBlank()) {
                 Surface(
                     color = Color(0xFF4A1D1B),
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_error_banner")
                 ) {
                     Text(
-                        text = errorMessage.orEmpty(),
+                        text = displayedError,
                         color = Color(0xFFFFD1CD),
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(12.dp)
@@ -192,6 +203,10 @@ fun AuthScreen(
 
             Button(
                 onClick = {
+                    if (effectiveWarning != null) {
+                        errorMessage = effectiveWarning
+                        return@Button
+                    }
                     errorMessage = null
                     isLoading = true
                     onGoogleSignInClicked(
@@ -238,6 +253,30 @@ fun AuthScreen(
                 } else {
                     Text(
                         text = stringResource(R.string.auth_sign_in_google),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            if (effectiveWarning != null && onOpenOfflineMonitor != null) {
+                OutlinedButton(
+                    onClick = onOpenOfflineMonitor,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("open_offline_monitor_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DocumentScanner,
+                        contentDescription = null,
+                        tint = ScannerTealBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Open Local Camera Monitor",
+                        color = ScannerTealBright,
                         style = MaterialTheme.typography.labelLarge
                     )
                 }

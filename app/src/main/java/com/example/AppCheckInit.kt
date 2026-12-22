@@ -22,7 +22,12 @@ private var debugTokenSource: String = "Unavailable"
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+            val initialized = FirebaseApp.initializeApp(context)
+            if (initialized == null && FirebaseApp.getApps(context).isEmpty()) {
+                debugTokenSource = "Firebase not configured"
+                Log.w(TAG, "FirebaseApp is not configured (missing or invalid google-services.json). Skipping App Check setup.")
+                return
+            }
         }
 
         if (BuildConfig.DEBUG) {
