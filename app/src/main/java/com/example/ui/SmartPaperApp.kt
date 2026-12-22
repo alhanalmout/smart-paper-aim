@@ -38,7 +38,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -54,6 +56,7 @@ import com.example.R
 import com.example.ai.GeminiPaperSolver
 import com.example.data.PaperSessionRepository
 import com.example.data.PreferencesRepository
+import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.MonitorScreen
 import com.example.ui.screens.ResultsScreen
@@ -126,6 +129,7 @@ fun SmartPaperApp(currentUserId: String) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val solvingCount by viewModel.activeSolvingCount.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     LaunchedEffect(viewModel) {
         viewModel.snackbarEvents.collect { message ->
@@ -134,8 +138,11 @@ fun SmartPaperApp(currentUserId: String) {
     }
 
     // Back from secondary tabs returns cleanly to Monitor before exiting the app.
-    BackHandler(enabled = selectedTab != AppTab.MONITOR) {
+    BackHandler(enabled = selectedTab != AppTab.MONITOR && !showDiagnostics) {
         viewModel.selectTab(AppTab.MONITOR)
+    }
+    BackHandler(enabled = showDiagnostics) {
+        showDiagnostics = false
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -146,7 +153,7 @@ fun SmartPaperApp(currentUserId: String) {
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                if (!useNavRail) {
+                if (!useNavRail && !showDiagnostics) {
                     NavigationBar {
                         Destinations.forEach { dest ->
                             val selected = selectedTab == dest.tab
@@ -168,7 +175,22 @@ fun SmartPaperApp(currentUserId: String) {
                 }
             }
         ) { innerPadding ->
-            if (useNavRail) {
+            if (showDiagnostics) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    DiagnosticsScreen(
+                        viewModel = viewModel,
+                        onBack = { showDiagnostics = false },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 720.dp)
+                    )
+                }
+            } else if (useNavRail) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
@@ -208,6 +230,7 @@ fun SmartPaperApp(currentUserId: String) {
                         TabContent(
                             selectedTab = selectedTab,
                             viewModel = viewModel,
+                            onOpenDiagnostics = { showDiagnostics = true },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -222,6 +245,7 @@ fun SmartPaperApp(currentUserId: String) {
                     TabContent(
                         selectedTab = selectedTab,
                         viewModel = viewModel,
+                        onOpenDiagnostics = { showDiagnostics = true },
                         modifier = Modifier
                             .fillMaxSize()
                             .widthIn(max = 600.dp)
@@ -256,6 +280,7 @@ private fun DestinationIcon(
 private fun TabContent(
     selectedTab: AppTab,
     viewModel: SmartPaperViewModel,
+    onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Crossfade(
@@ -265,10 +290,16 @@ private fun TabContent(
         label = "tab_crossfade"
     ) { tab ->
         when (tab) {
-            AppTab.MONITOR -> MonitorScreen(viewModel = viewModel)
+            AppTab.MONITOR -> MonitorScreen(
+                viewModel = viewModel,
+                onOpenDiagnostics = onOpenDiagnostics
+            )
             AppTab.RESULTS -> ResultsScreen(viewModel = viewModel)
             AppTab.HISTORY -> HistoryScreen(viewModel = viewModel)
-            AppTab.SESSION -> SessionSettingsScreen(viewModel = viewModel)
+            AppTab.SESSION -> SessionSettingsScreen(
+                viewModel = viewModel,
+                onOpenDiagnostics = onOpenDiagnostics
+            )
         }
     }
 }

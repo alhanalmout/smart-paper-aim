@@ -22,6 +22,13 @@ import com.example.data.PreferredLanguage
 import com.example.data.StudySession
 import com.example.data.UiState
 import com.example.data.UserSettings
+import com.example.diagnostics.AppCheckDiagState
+import com.example.diagnostics.CheckStatus
+import com.example.diagnostics.DiagnosticsHelper
+import com.example.diagnostics.FirestoreDiagState
+import com.example.diagnostics.GeminiDiagState
+import com.example.diagnostics.SampleAiParsedResult
+import com.example.diagnostics.SampleCameraCheckResult
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +102,15 @@ class SmartPaperViewModel(
 
     private val _useBackCamera = MutableStateFlow(true)
     val useBackCamera: StateFlow<Boolean> = _useBackCamera.asStateFlow()
+
+    private val _appCheckDiagState = MutableStateFlow(AppCheckDiagState())
+    val appCheckDiagState: StateFlow<AppCheckDiagState> = _appCheckDiagState.asStateFlow()
+
+    private val _firestoreDiagState = MutableStateFlow(FirestoreDiagState())
+    val firestoreDiagState: StateFlow<FirestoreDiagState> = _firestoreDiagState.asStateFlow()
+
+    private val _geminiDiagState = MutableStateFlow(GeminiDiagState())
+    val geminiDiagState: StateFlow<GeminiDiagState> = _geminiDiagState.asStateFlow()
 
     private val inFlightHashes = MutableStateFlow<Set<String>>(emptySet())
     private var autoSessionCreated = false
@@ -579,6 +595,135 @@ class SmartPaperViewModel(
 
     fun emitMessage(message: String) {
         _snackbarEvents.tryEmit(message)
+    }
+
+    fun runAppCheckTest() {
+        if (_appCheckDiagState.value.status == CheckStatus.RUNNING) return
+        viewModelScope.launch {
+            _appCheckDiagState.value = _appCheckDiagState.value.copy(
+                status = CheckStatus.RUNNING,
+                summary = "Requesting attestation token from Firebase App Check…",
+                errorDetail = null,
+                hint = null,
+            )
+            val result = DiagnosticsHelper.testAppCheckToken()
+            _appCheckDiagState.value = result
+        }
+    }
+
+    fun runFirestorePingTest() {
+        if (_firestoreDiagState.value.status == CheckStatus.RUNNING) return
+        viewModelScope.launch {
+            _firestoreDiagState.value = _firestoreDiagState.value.copy(
+                status = CheckStatus.RUNNING,
+                summary = "Pinging Firestore server (Source.SERVER)…",
+                errorDetail = null,
+            )
+            val targetSession = _activeSessionId.value
+            val ping = repository.pingSessionServer(targetSession)
+            ping.onSuccess { (elapsedMs, exists) ->
+                _firestoreDiagState.value = FirestoreDiagState(
+                    status = CheckStatus.PASS,
+                    summary = if (targetSession.isNotBlank()) {
+                        "Server responded for session $targetSession (${elapsedMs} ms)."
+                    } else {
+                        "Server responded for user profile (${elapsedMs} ms)."
+                    },
+                    serverDocExists = exists,
+                    latencyMs = elapsedMs,
+                    errorDetail = null,
+                )
+            }.onFailure { err ->
+                _firestoreDiagState.value = FirestoreDiagState(
+                    status = CheckStatus.FAIL,
+                    summary = "Firestore server ping failed.",
+                    serverDocExists = null,
+                    latencyMs = null,
+                    errorDetail = (err.localizedMessage ?: err.javaClass.simpleName).take(360),
+                )
+            }
+        }
+    }
+
+    fun runGeminiSampleTest() {
+        if (_geminiDiagState.value.status == CheckStatus.RUNNING) return
+        viewModelScope.launch {
+            val bitmap = withContext(Dispatchers.Default) {
+                DiagnosticsHelper.createSampleQuestionBitmap()
+            }
+            val cameraMetrics = withContext(Dispatchers.Default) {
+                PaperImageProcessor.analyzeBitmap(bitmap)
+            }
+            val cameraCheck = SampleCameraCheckResult(
+                paperFound = cameraMetrics.paperFound,
+                sharpnessScore = cameraMetrics.sharpnessScore,
+                edgeDensity = cameraMetrics.edgeDensity,
+                visibilityScore = cameraMetrics.visibilityScore,
+                dHashHex = cameraMetrics.dHashHex,
+            )
+
+            _geminiDiagState.value = GeminiDiagState(
+                status = CheckStatus.RUNNING,
+                summary = "Camera pipeline analyzed sample worksheet. Sending image to Gemini…",
+                sampleBitmap = bitmap,
+                sampleCameraResult = cameraCheck,
+                aiResult = null,
+                latencyMs = null,
+                errorDetail = null,
+                hint = null,
+            )
+
+            val startedNs = System.nanoTime()
+            val solveResult = solver.solvePaperImage(
+                bitmap = bitmap,
+                preferredLanguage = PreferredLanguage.ENGLISH,
+                onProgress = { msg ->
+                    _geminiDiagState.value = _geminiDiagState.value.copy(summary = msg)
+                }
+            )
+            val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+
+            solveResult.onSuccess { solution ->
+                val firstQ = solution.questions.firstOrNull()
+                _geminiDiagState.value = GeminiDiagState(
+                    status = CheckStatus.PASS,
+                    summary = "Gemini solved the sample worksheet in ${elapsedMs} ms.",
+                    sampleBitmap = bitmap,
+                    sampleCameraResult = cameraCheck,
+                    aiResult = SampleAiParsedResult(
+                        title = solution.title,
+                        subject = solution.subject,
+                        language = solution.detectedLanguage.label,
+                        questionCount = solution.questions.size,
+                        firstQuestion = firstQ?.questionText.orEmpty().ifBlank { "No question text returned" },
+                        firstAnswer = firstQ?.finalAnswer.orEmpty().ifBlank { "No final answer returned" },
+                        stepCount = firstQ?.steps?.size ?: 0,
+                        modelUsed = solution.modelUsed,
+                    ),
+                    latencyMs = elapsedMs,
+                    errorDetail = null,
+                    hint = null,
+                )
+            }.onFailure { err ->
+                val rawMessage = err.localizedMessage ?: err.javaClass.simpleName
+                _geminiDiagState.value = GeminiDiagState(
+                    status = CheckStatus.FAIL,
+                    summary = "AI processing failed after ${elapsedMs} ms.",
+                    sampleBitmap = bitmap,
+                    sampleCameraResult = cameraCheck,
+                    aiResult = null,
+                    latencyMs = elapsedMs,
+                    errorDetail = rawMessage.take(400),
+                    hint = DiagnosticsHelper.classifyAiError(rawMessage),
+                )
+            }
+        }
+    }
+
+    fun runAllDiagnostics() {
+        runAppCheckTest()
+        runFirestorePingTest()
+        runGeminiSampleTest()
     }
 
     private fun unwrapFirestoreError(error: Throwable): FirebaseFirestoreException? =

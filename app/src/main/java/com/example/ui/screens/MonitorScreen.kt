@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -47,6 +48,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -91,6 +93,7 @@ import com.example.viewmodel.SmartPaperViewModel
 @Composable
 fun MonitorScreen(
     viewModel: SmartPaperViewModel,
+    onOpenDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -253,7 +256,8 @@ fun MonitorScreen(
                     MonitorTopHeader(
                         sessionId = activeSession?.id.orEmpty(),
                         solvingCount = solvingCount,
-                        isMonitoring = isMonitoring
+                        isMonitoring = isMonitoring,
+                        onOpenDiagnostics = onOpenDiagnostics
                     )
                     ViewfinderCard(
                         modifier = Modifier
@@ -320,7 +324,8 @@ fun MonitorScreen(
                 MonitorTopHeader(
                     sessionId = activeSession?.id.orEmpty(),
                     solvingCount = solvingCount,
-                    isMonitoring = isMonitoring
+                    isMonitoring = isMonitoring,
+                    onOpenDiagnostics = onOpenDiagnostics
                 )
                 SolvingStatusBanner(
                     solvingCount = solvingCount,
@@ -380,13 +385,14 @@ private fun MonitorTopHeader(
     sessionId: String,
     solvingCount: Int,
     isMonitoring: Boolean,
+    onOpenDiagnostics: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "Paper Monitor",
                 style = MaterialTheme.typography.headlineMedium,
@@ -398,43 +404,58 @@ private fun MonitorTopHeader(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Surface(
-            color = when {
-                solvingCount > 0 -> MaterialTheme.colorScheme.primaryContainer
-                isMonitoring -> MaterialTheme.colorScheme.secondaryContainer
-                else -> MaterialTheme.colorScheme.surfaceVariant
-            },
-            shape = RoundedCornerShape(50)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Surface(
+                color = when {
+                    solvingCount > 0 -> MaterialTheme.colorScheme.primaryContainer
+                    isMonitoring -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                },
+                shape = RoundedCornerShape(50)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                solvingCount > 0 -> MaterialTheme.colorScheme.primary
-                                isMonitoring -> MaterialTheme.colorScheme.secondary
-                                else -> MaterialTheme.colorScheme.outline
-                            }
-                        )
-                )
-                Text(
-                    text = when {
-                        solvingCount > 0 -> "SOLVING ($solvingCount)"
-                        isMonitoring -> "LIVE SCAN"
-                        else -> "PAUSED"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when {
-                        solvingCount > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
-                        isMonitoring -> MaterialTheme.colorScheme.onSecondaryContainer
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    solvingCount > 0 -> MaterialTheme.colorScheme.primary
+                                    isMonitoring -> MaterialTheme.colorScheme.secondary
+                                    else -> MaterialTheme.colorScheme.outline
+                                }
+                            )
+                    )
+                    Text(
+                        text = when {
+                            solvingCount > 0 -> "SOLVING ($solvingCount)"
+                            isMonitoring -> "LIVE SCAN"
+                            else -> "PAUSED"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            solvingCount > 0 -> MaterialTheme.colorScheme.onPrimaryContainer
+                            isMonitoring -> MaterialTheme.colorScheme.onSecondaryContainer
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+            IconButton(
+                onClick = onOpenDiagnostics,
+                modifier = Modifier.testTag("open_diagnostics_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BugReport,
+                    contentDescription = "Open Debug Diagnostics",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

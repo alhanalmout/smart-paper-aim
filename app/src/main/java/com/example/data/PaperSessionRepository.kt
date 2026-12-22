@@ -9,6 +9,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -447,6 +448,35 @@ class PaperSessionRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Read-only server round-trip probe used by the on-device Debug Diagnostics screen.
+     * Bypasses local cache via Source.SERVER to verify live Firestore connectivity and rules.
+     */
+    suspend fun pingSessionServer(sessionId: String): Result<Pair<Long, Boolean>> {
+        val targetPath = if (SESSION_ID_REGEX.matches(sessionId)) {
+            "sessions/$sessionId"
+        } else {
+            "users/${auth.currentUser?.uid.orEmpty()}"
+        }
+        return try {
+            val uid = requireUserId()
+            val docRef = if (SESSION_ID_REGEX.matches(sessionId)) {
+                db.collection("sessions").document(sessionId)
+            } else {
+                db.collection("users").document(uid)
+            }
+            val startedNs = System.nanoTime()
+            val snapshot = docRef.get(Source.SERVER).await()
+            val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            Result.success(elapsedMs to snapshot.exists())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, targetPath)
             Result.failure(e)
         }
     }

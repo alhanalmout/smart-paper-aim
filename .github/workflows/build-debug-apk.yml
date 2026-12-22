@@ -69,13 +69,18 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check Firebase client configuration
+      - name: Check Firebase config and credential hygiene
         run: |
           if [ ! -f app/google-services.json ]; then
             echo "::warning::app/google-services.json is missing. Google Sign-In, Firestore, and Firebase AI Logic require it."
           else
             echo "app/google-services.json detected."
           fi
+          if grep -rnE "GEMINI_API_KEY|signInAnonymously" app/src/main/; then
+            echo "::error::Found disallowed GEMINI_API_KEY or signInAnonymously usage in app/src/main/."
+            exit 1
+          fi
+          echo "Credential and Auth hygiene check passed."
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
@@ -95,6 +100,14 @@ jobs:
             echo "- **Size:** $APK_SIZE"
             echo "- **SHA-256:** \`$APK_SHA256\`"
             echo "- **Min Android:** 7.0 (API 24) — tested target includes Android 12 (API 31/32)"
+            echo ""
+            echo "### On-Device Testing Checklist (No PC or ADB Needed)"
+            echo "1. Download the \`smart-paper-ai-debug-apk\` artifact, extract \`app-debug.apk\`, and install it on your Android device."
+            echo "2. Sign in with Google, then open **Session → Debug Diagnostics** (or tap the bug icon on **Monitor**)."
+            echo "3. Tap **Copy** next to the **App Check Debug Token** (visible in debug builds only)."
+            echo "4. In **Firebase Console → App Check → Apps → Smart Paper AI → Manage debug tokens**, paste the token and save."
+            echo "5. Return to the app and tap **Test App Check**, **Test Server Ping**, and **Test Sample Question Image** (or **Run All**)."
+            echo "6. Confirm **Camera Detection** (local) and **AI Processing** (cloud) results separately."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK artifact

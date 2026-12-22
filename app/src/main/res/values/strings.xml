@@ -40,4 +40,9 @@
     <string name="session_sign_out">Sign Out</string>
     <string name="session_ai_info_title">AI Engine: Firebase AI Logic</string>
     <string name="session_ai_info_body">Gemini runs securely via Firebase App Check attestation. No manual API key is required or stored on the device.</string>
+
+    <string name="diagnostics_title">Debug Diagnostics</string>
+    <string name="diagnostics_entry_body">Inspect App Check debug token, Auth SHA-1, Firestore ping, camera detection, and run a sample Gemini test without a PC.</string>
+    <string name="diagnostics_open">Open Diagnostics</string>
+    <string name="diagnostics_security_note">No API keys, OAuth secrets, or signed App Check JWTs are displayed or logged on this screen.</string>
 </resources>
