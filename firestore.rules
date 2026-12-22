@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSessionId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 32 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 40 &&
+        data.activeSessionId is string && isValidSessionId(data.activeSessionId) &&
+        data.preferredLanguage in ['AUTO', 'ENGLISH', 'ARABIC'] &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemberList(members) {
+      return members is list &&
+        members.size() >= 1 &&
+        members.size() <= 10 &&
+        members[0] is string;
+    }
+
+    function isValidStudySession(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.joinPin is string && data.joinPin.size() >= 4 && data.joinPin.size() <= 8 &&
+        data.joinPin.matches('^[a-zA-Z0-9]+$') &&
+        (!('lastJoinPin' in data) || (data.lastJoinPin is string && data.lastJoinPin.size() >= 4 && data.lastJoinPin.size() <= 8)) &&
+        isValidMemberList(data.memberUids) &&
+        data.ownerUid in data.memberUids &&
+        data.paperCount is int && data.paperCount >= 0 && data.paperCount <= 100000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPaperCapture(data, sessionId) {
+      return data.sessionId is string && data.sessionId == sessionId &&
+        data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+        data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 40 &&
+        isValidMemberList(data.memberUids) &&
+        data.authorUid in data.memberUids &&
+        data.imageHash is string && data.imageHash.size() >= 1 && data.imageHash.size() <= 32 &&
+        data.imageHash.matches('^[a-fA-F0-9]+$') &&
+        data.source in ['CAMERA_AUTO', 'CAMERA_MANUAL', 'PHOTO_PICKER'] &&
+        data.status in ['SOLVING', 'SOLVED', 'FAILED'] &&
+        data.subject is string && data.subject.size() <= 60 &&
+        data.language in ['AUTO', 'ENGLISH', 'ARABIC', 'MIXED'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        (data.sharpnessScore is number && data.sharpnessScore >= 0) &&
+        data.questions is list && data.questions.size() <= 30 &&
+        (data.questions.size() == 0 || data.questions[0] is map) &&
+        (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500)) &&
+        (!('localImagePath' in data) || (data.localImagePath is string && data.localImagePath.size() <= 260)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        incoming().keys().hasAll(['userId', 'deviceLabel', 'activeSessionId', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'deviceLabel', 'activeSessionId', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        isValidUserSettings(incoming(), userId);
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserSettings(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['deviceLabel', 'activeSessionId', 'preferredLanguage', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /sessions/{sessionId} {
+      allow get: if isSignedIn() && isValidSessionId(sessionId) && request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+        isValidSessionId(sessionId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().memberUids.size() == 1 &&
+        incoming().memberUids[0] == request.auth.uid &&
+        incoming().paperCount == 0 &&
+        incoming().keys().hasAll(['ownerUid', 'name', 'joinPin', 'memberUids', 'paperCount', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'name', 'joinPin', 'memberUids', 'paperCount', 'createdAt', 'updatedAt']) &&
+        isValidStudySession(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidSessionId(sessionId) &&
+        isValidStudySession(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().joinPin == existing().joinPin &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action 1: Owner updates session name
+          (request.auth.uid == existing().ownerUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+          // Action 2: Member increments paperCount on capture
+          (request.auth.uid in existing().memberUids &&
+            incoming().paperCount >= existing().paperCount &&
+            incoming().paperCount <= existing().paperCount + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['paperCount', 'updatedAt'])) ||
+          // Action 3: Join session with valid joinPin (adds strictly caller's UID)
+          (!(request.auth.uid in existing().memberUids) &&
+            'lastJoinPin' in incoming() &&
+            incoming().lastJoinPin == existing().joinPin &&
+            request.auth.uid in incoming().memberUids &&
+            incoming().memberUids.hasAll(existing().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastJoinPin', 'updatedAt'])) ||
+          // Action 4: Member leaves session (removes strictly caller's UID; owner cannot remove self)
+          (request.auth.uid in existing().memberUids &&
+            request.auth.uid != existing().ownerUid &&
+            !(request.auth.uid in incoming().memberUids) &&
+            existing().memberUids.hasAll(incoming().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+        );
+
+      allow delete: if isSignedIn() && isValidSessionId(sessionId) && request.auth.uid == existing().ownerUid;
+
+      match /papers/{paperId} {
+        allow get: if isSignedIn() && isValidSessionId(sessionId) && isValidId(paperId) &&
+          request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+        allow create: if isSignedIn() &&
+          isValidSessionId(sessionId) &&
+          isValidId(paperId) &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().keys().hasAll(['sessionId', 'authorUid', 'deviceLabel', 'memberUids', 'imageHash', 'source', 'status', 'subject', 'language', 'title', 'sharpnessScore', 'questions', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['sessionId', 'authorUid', 'deviceLabel', 'memberUids', 'imageHash', 'source', 'status', 'subject', 'language', 'title', 'sharpnessScore', 'questions', 'errorMessage', 'localImagePath', 'createdAt', 'updatedAt']) &&
+          isValidPaperCapture(incoming(), sessionId) &&
+          exists(/databases/$(database)/documents/sessions/$(sessionId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids &&
+          incoming().memberUids.hasAll(get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids) &&
+          get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids.hasAll(incoming().memberUids);
+
+        allow update: if isSignedIn() &&
+          isValidSessionId(sessionId) &&
+          isValidId(paperId) &&
+          isValidPaperCapture(incoming(), sessionId) &&
+          incoming().sessionId == existing().sessionId &&
+          incoming().authorUid == existing().authorUid &&
+          incoming().imageHash == existing().imageHash &&
+          incoming().source == existing().source &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            // Action 1: Author updates solving result / retry status
+            (request.auth.uid == existing().authorUid &&
+              request.auth.uid in existing().memberUids &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'subject', 'language', 'title', 'questions', 'errorMessage', 'updatedAt'])) ||
+            // Action 2: Sync denormalized memberUids to match parent session after a member joins/leaves
+            (request.auth.uid in get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids &&
+              incoming().memberUids.hasAll(get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids) &&
+              get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberUids.hasAll(incoming().memberUids) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+          );
+
+        allow delete: if isSignedIn() && isValidSessionId(sessionId) && isValidId(paperId) &&
+          request.auth.uid in existing().memberUids &&
+          (request.auth.uid == existing().authorUid ||
+           request.auth.uid == get(/databases/$(database)/documents/sessions/$(sessionId)).data.ownerUid);
+      }
+    }
+  }
+}

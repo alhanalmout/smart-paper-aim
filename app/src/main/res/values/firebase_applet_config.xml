@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-smartpap-b4e019b0-ca54-415b-a2dc-10398488661e</string>
+    <string name="recaptcha_site_key" translatable="false">6LeUPk4uAAAAANs6xsu47qJ1F44ubyAtVrhmK8GO</string>
+</resources>

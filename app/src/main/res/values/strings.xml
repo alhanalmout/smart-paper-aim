@@ -1,0 +1,43 @@
+<resources>
+    <string name="app_name">Smart Paper AI</string>
+    <string name="nav_monitor">Monitor</string>
+    <string name="nav_results">Results</string>
+    <string name="nav_history">History</string>
+    <string name="nav_session">Session</string>
+
+    <string name="auth_title">Smart Paper AI</string>
+    <string name="auth_subtitle">Point at any worksheet. Detect clear, stable pages automatically and get step-by-step Arabic &amp; English solutions synced across your devices.</string>
+    <string name="auth_feature_camera">Continuous CameraX detection with sharpness &amp; duplicate hash guards</string>
+    <string name="auth_feature_ai">Keyless Gemini AI solving powered by Firebase AI Logic</string>
+    <string name="auth_feature_sync">Real Firestore session sync between phone and tablet</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_privacy_note">Camera only operates while the app is open on screen.</string>
+
+    <string name="permission_camera_title">Camera access required</string>
+    <string name="permission_camera_body">Smart Paper AI uses your camera only while you are monitoring a worksheet on screen. No background capture is performed.</string>
+    <string name="permission_camera_grant">Allow Camera</string>
+    <string name="permission_pick_photo">Import Photo</string>
+
+    <string name="monitor_start">Start Monitoring</string>
+    <string name="monitor_stop">Stop Monitoring</string>
+    <string name="monitor_capture">Capture</string>
+    <string name="monitor_foreground_notice">Foreground-only camera: Android pauses camera access when the app leaves the screen.</string>
+    <string name="monitor_stopped_title">Monitor paused</string>
+    <string name="monitor_stopped_hint">Tap Start Monitoring to analyze live frames and auto-capture clear pages.</string>
+
+    <string name="results_empty_title">No solved paper yet</string>
+    <string name="results_empty_body">Capture a worksheet on the Monitor screen or import a photo to see step-by-step solutions here.</string>
+    <string name="results_retry">Retry Solving</string>
+    <string name="results_copy">Copy All</string>
+
+    <string name="history_empty_title">Your study log is empty</string>
+    <string name="history_empty_body">Every captured paper and its step-by-step answer will appear here and sync with your active session.</string>
+    <string name="history_search_hint">Search title, subject, or question…</string>
+
+    <string name="session_title">Sync &amp; Settings</string>
+    <string name="session_create">New Session</string>
+    <string name="session_join">Join Session</string>
+    <string name="session_sign_out">Sign Out</string>
+    <string name="session_ai_info_title">AI Engine: Firebase AI Logic</string>
+    <string name="session_ai_info_body">Gemini runs securely via Firebase App Check attestation. No manual API key is required or stored on the device.</string>
+</resources>

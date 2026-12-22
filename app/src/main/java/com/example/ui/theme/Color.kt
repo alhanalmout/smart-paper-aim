@@ -1,0 +1,41 @@
+package com.example.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Optical Lab Editorial Palette
+val OpticalNavy = Color(0xFF14263E)
+val OpticalNavyLight = Color(0xFF1E3A5F)
+val OpticalIndigoSoft = Color(0xFFD6E4F7)
+val ScannerTeal = Color(0xFF008F80)
+val ScannerTealBright = Color(0xFF2DD4BF)
+val ScannerTealContainer = Color(0xFFCCF5EE)
+val AmberFocus = Color(0xFFD97706)
+val AmberFocusContainer = Color(0xFFFEF3C7)
+val CrimsonError = Color(0xFFC83E37)
+val CrimsonErrorContainer = Color(0xFFFCE8E6)
+
+// Light Surface Roles (Warm Academic Paper)
+val PaperCanvas = Color(0xFFF7F5F0)
+val PaperSurface = Color(0xFFFFFFFF)
+val PaperSurfaceVariant = Color(0xFFECE8E0)
+val PaperSurfaceContainer = Color(0xFFF1EEE8)
+val PaperOutline = Color(0xFFD5CFC4)
+val PaperOutlineVariant = Color(0xFFE5E0D7)
+val InkPrimary = Color(0xFF14181F)
+val InkSecondary = Color(0xFF525A66)
+
+// Dark Surface Roles (Obsidian Optical Viewfinder)
+val ObsidianCanvas = Color(0xFF0D1117)
+val ObsidianSurface = Color(0xFF151B23)
+val ObsidianSurfaceVariant = Color(0xFF202733)
+val ObsidianSurfaceContainer = Color(0xFF1A212C)
+val ObsidianOutline = Color(0xFF333D4D)
+val ObsidianOutlineVariant = Color(0xFF262E3B)
+val DarkInkPrimary = Color(0xFFF0F4F8)
+val DarkInkSecondary = Color(0xFF9CA8B8)
+val DarkPrimary = Color(0xFF9CC6FF)
+val DarkOnPrimary = Color(0xFF0A2444)
+val DarkPrimaryContainer = Color(0xFF1E3A5F)
+val DarkOnPrimaryContainer = Color(0xFFD6E4F7)
+val DarkSecondaryContainer = Color(0xFF0F3D39)
+val DarkOnSecondaryContainer = Color(0xFF7CF2E3)

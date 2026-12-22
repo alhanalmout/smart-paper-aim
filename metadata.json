@@ -1,0 +1,6 @@
+{
+  "name": "Smart Paper AI",
+  "description": "Camera-based paper document monitor that detects stable pages, prevents duplicate captures, and solves academic questions step-by-step in Arabic and English with real session-based cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

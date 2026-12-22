@@ -1,0 +1,72 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Private non-PII user preferences for Smart Paper AI.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "deviceLabel": { "type": "string", "description": "Human-readable device label such as Galaxy Tab A7." },
+        "activeSessionId": { "type": "string", "description": "Currently selected shared session ID." },
+        "preferredLanguage": { "type": "string", "enum": ["AUTO", "ENGLISH", "ARABIC"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "deviceLabel", "activeSessionId", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "StudySession": {
+      "title": "StudySession",
+      "description": "Shared session document for synchronizing captured papers and solutions across two Android devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "name": { "type": "string", "description": "Session display name." },
+        "joinPin": { "type": "string", "description": "4 to 8 character alphanumeric PIN required for another account to join." },
+        "lastJoinPin": { "type": "string", "description": "Optional verification PIN supplied by a joining account." },
+        "memberUids": { "type": "array", "description": "Bounded list (max 10) of authorized Firebase Auth UIDs in this session." },
+        "paperCount": { "type": "integer", "description": "Total captured papers counter." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." }
+      },
+      "required": ["ownerUid", "name", "joinPin", "memberUids", "paperCount", "createdAt", "updatedAt"]
+    },
+    "PaperCapture": {
+      "title": "PaperCapture",
+      "description": "Captured paper metadata, perceptual hash, solving status, and structured Gemini answers.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "description": "Parent StudySession ID." },
+        "authorUid": { "type": "string", "description": "UID of the device/user that captured this paper." },
+        "deviceLabel": { "type": "string", "description": "Device label where the capture occurred." },
+        "memberUids": { "type": "array", "description": "Denormalized bounded list (max 10) matching the parent session members." },
+        "imageHash": { "type": "string", "description": "64-bit perceptual difference hash (dHash) in hex." },
+        "source": { "type": "string", "enum": ["CAMERA_AUTO", "CAMERA_MANUAL", "PHOTO_PICKER"] },
+        "status": { "type": "string", "enum": ["SOLVING", "SOLVED", "FAILED"] },
+        "subject": { "type": "string", "description": "Detected academic subject." },
+        "language": { "type": "string", "enum": ["AUTO", "ENGLISH", "ARABIC", "MIXED"] },
+        "title": { "type": "string", "description": "Short summary title for the captured worksheet." },
+        "sharpnessScore": { "type": "number", "description": "Laplacian variance sharpness score at capture time." },
+        "questions": { "type": "array", "description": "Bounded list (max 30) of recognized questions with final answers and step-by-step explanations." },
+        "errorMessage": { "type": "string", "description": "Optional error text if AI solving failed." },
+        "localImagePath": { "type": "string", "description": "Optional local path on the capturing device only." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written with FieldValue.serverTimestamp()." }
+      },
+      "required": ["sessionId", "authorUid", "deviceLabel", "memberUids", "imageHash", "source", "status", "subject", "language", "title", "sharpnessScore", "questions", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "User preferences and active session pointer."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/StudySession" },
+      "description": "Shared study session enabling real-time two-device sync."
+    },
+    "/sessions/{sessionId}/papers/{paperId}": {
+      "schema": { "$ref": "#/entities/PaperCapture" },
+      "description": "Captured paper documents and their AI-solved answers inside a session."
+    }
+  }
+}
