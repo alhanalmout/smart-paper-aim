@@ -72,6 +72,12 @@ import com.example.data.PaperCapture
 import com.example.data.PaperStatus
 import com.example.data.SolvedQuestion
 import com.example.data.UiState
+import com.example.presentation.AdaptivePresentationEngine
+import com.example.presentation.PresentationContext
+import com.example.presentation.PresentationElementKind
+import com.example.presentation.PresentationPlan
+import com.example.presentation.PresentationSectionRole
+import com.example.orchestrator.ConsolidatedVerificationStatus
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.ParsedSolution
 import com.example.ui.solution.SolutionBlockRegistry
@@ -155,6 +161,8 @@ fun PaperSolutionDetailContent(
     parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
     questionParser: (SolvedQuestion) -> ParsedSolution = DEFAULT_QUESTION_PARSER,
     onParsedSolutionsReady: ((Map<Int, ParsedSolution>) -> Unit)? = null,
+    presentationEngine: AdaptivePresentationEngine = remember { AdaptivePresentationEngine() },
+    presentationContextProvider: ((Int, SolvedQuestion, ParsedSolution) -> PresentationContext)? = null,
 ) {
     val clipboardManager = LocalClipboardManager.current
     val status = PaperStatus.fromRaw(paper.status)
@@ -183,6 +191,27 @@ fun PaperSolutionDetailContent(
         }
         value = computed
         onParsedSolutionsReady?.invoke(computed)
+    }
+
+    // Build optional Phase 8 adaptive presentation plans off the main thread from the SAME ParsedSolution objects.
+    // Zero Gemini calls, zero regeneration, zero mutation of original solution content.
+    val presentationPlans by produceState<Map<Int, PresentationPlan>>(
+        initialValue = emptyMap(),
+        key1 = parsedSolutions,
+        key2 = presentationContextProvider,
+    ) {
+        value = if (parsedSolutions.isEmpty()) {
+            emptyMap()
+        } else {
+            withContext(parseDispatcher) {
+                paper.questions.mapIndexedNotNull { index, question ->
+                    val parsed = parsedSolutions[index] ?: return@mapIndexedNotNull null
+                    val ctx = presentationContextProvider?.invoke(index, question, parsed)
+                        ?: PresentationContext(question = question, parsedSolution = parsed, questionIndex = index)
+                    index to presentationEngine.present(ctx)
+                }.toMap()
+            }
+        }
     }
 
     val blockRegistry = rememberDefaultSolutionBlockRegistry { _, text ->
@@ -470,6 +499,7 @@ fun PaperSolutionDetailContent(
                     index = index,
                     question = question,
                     parsedSolution = parsedSolution,
+                    presentationPlan = presentationPlans[index],
                     registry = blockRegistry,
                     initiallyExpanded = index == 0,
                     onCopyAnswer = { answerText ->
@@ -663,6 +693,7 @@ private fun IntelligentQuestionSolutionCard(
     index: Int,
     question: SolvedQuestion,
     parsedSolution: ParsedSolution?,
+    presentationPlan: PresentationPlan? = null,
     registry: SolutionBlockRegistry,
     initiallyExpanded: Boolean,
     onCopyAnswer: (String) -> Unit,
@@ -832,6 +863,118 @@ private fun IntelligentQuestionSolutionCard(
                                 )
                             }
                         }
+                        presentationPlan != null &&
+                            !presentationPlan.usedFallbackToClassic &&
+                            presentationPlan.integrityReport.isValid &&
+                            parsedSolution.blocks.isNotEmpty() -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                // Separated verification status banner when Phase 7 metadata is attached
+                                presentationPlan.verificationSummary?.let { ver ->
+                                    val badgeColor = when (ver.overallStatus) {
+                                        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.secondaryContainer
+                                        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.errorContainer
+                                        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.tertiaryContainer
+                                        else -> MaterialTheme.colorScheme.surfaceVariant
+                                    }
+                                    val badgeTextColor = when (ver.overallStatus) {
+                                        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.onErrorContainer
+                                        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.onTertiaryContainer
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    Surface(
+                                        color = badgeColor,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("presentation_verification_banner_$index")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Verification: ${ver.statusLabel}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = badgeTextColor,
+                                            )
+                                            if (ver.hasSevereVisualUncertainty) {
+                                                Text(
+                                                    text = "Visual uncertainty detected — image accuracy is not independently verified.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = badgeTextColor,
+                                                )
+                                            }
+                                            if (ver.invalidFindings.isNotEmpty()) {
+                                                Text(
+                                                    text = ver.invalidFindings.first(),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = badgeTextColor,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Organized domain-profile sections rendering exact original SolutionBlock references
+                                presentationPlan.sections.forEach { section ->
+                                    val sectionBlocks = section.elements.mapNotNull { it.sourceBlock }
+                                    if (!section.isMetadataSection && sectionBlocks.isNotEmpty()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("presentation_section_${index}_${section.role.key}"),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isRtl && section.arabicTitle.isNotBlank()) section.arabicTitle else section.title,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontFamily = textFamily,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                ),
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                            sectionBlocks.forEach { block ->
+                                                registry.RenderBlock(block)
+                                            }
+                                        }
+                                    } else if (section.role == PresentationSectionRole.CORRECTION_HISTORY) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("presentation_correction_history_$index")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = section.title,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                section.elements
+                                                    .filter { it.kind == PresentationElementKind.CORRECTION_RECORD }
+                                                    .forEach { rec ->
+                                                        Text(
+                                                            text = rec.exactText,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         parsedSolution.blocks.isNotEmpty() -> {
                             Column(
                                 modifier = Modifier
@@ -839,6 +982,14 @@ private fun IntelligentQuestionSolutionCard(
                                     .padding(top = 2.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                if (presentationPlan?.usedFallbackToClassic == true) {
+                                    Text(
+                                        text = "Reverted to original structured representation due to presentation integrity check.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.testTag("presentation_classic_fallback_notice_$index"),
+                                    )
+                                }
                                 parsedSolution.blocks.forEach { block ->
                                     registry.RenderBlock(block)
                                 }

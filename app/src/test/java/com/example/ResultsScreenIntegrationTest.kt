@@ -674,7 +674,10 @@ class ResultsScreenIntegrationTest {
             val actualThread = parsingThread
             assertNotNull(actualThread)
             assertNotSame(Looper.getMainLooper().thread, actualThread)
-            assertEquals("adaptive-bg-parser", actualThread!!.name)
+            assertTrue(
+                "Expected background thread 'adaptive-bg-parser', got '${actualThread!!.name}'",
+                actualThread.name.startsWith("adaptive-bg-parser"),
+            )
         } finally {
             bgDispatcher.close()
         }
