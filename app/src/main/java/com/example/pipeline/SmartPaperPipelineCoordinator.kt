@@ -64,18 +64,7 @@ class SmartPaperPipelineCoordinator(
         val stageRecords = mutableListOf<PipelineStageRecord>()
         var geminiCallCount = 0
 
-        // Stage 1: Image processing runs inside GeminiPaperSolver.solvePaperImage via PaperImageProcessor
-        val imageStageStart = System.nanoTime()
-        stageRecords.add(
-            PipelineStageRecord(
-                stage = PipelineStage.IMAGE_PROCESSING,
-                status = PipelineStageStatus.EXECUTED,
-                durationMs = elapsedMs(imageStageStart),
-                reason = "Delegated to PaperImageProcessor inside solver gateway.",
-            )
-        )
-
-        // Stage 2: Single solution generation call
+        // Stage 1: Single solution generation call (delegates image preprocessing to PaperImageProcessor)
         val solveStart = System.nanoTime()
         onProgress("Analyzing paper with Gemini…")
         val solveResult = try {
@@ -110,6 +99,22 @@ class SmartPaperPipelineCoordinator(
             return Result.failure(error)
         }
 
+        stageRecords.add(
+            PipelineStageRecord(
+                stage = PipelineStage.IMAGE_PROCESSING,
+                status = if (rawSolution.imageQuality != null) {
+                    PipelineStageStatus.EXECUTED
+                } else {
+                    PipelineStageStatus.SKIPPED
+                },
+                durationMs = 0L,
+                reason = if (rawSolution.imageQuality != null) {
+                    "prepared_inside_solver_gateway"
+                } else {
+                    "no_image_quality_metadata"
+                },
+            )
+        )
         stageRecords.add(
             PipelineStageRecord(
                 stage = PipelineStage.SOLUTION_GENERATION,
@@ -263,6 +268,7 @@ class SmartPaperPipelineCoordinator(
             )
 
             val provList = orchestrationResult.toolProvenance
+            val questionToolStatuses = linkedMapOf<String, String>()
             provList.forEach { prov ->
                 toolIdsUsed.add(prov.toolId)
             }
@@ -270,19 +276,21 @@ class SmartPaperPipelineCoordinator(
                 capRes.toolStatuses.forEach { (toolId, status) ->
                     toolIdsUsed.add(toolId)
                     toolStatuses[toolId] = status.key
+                    questionToolStatuses[toolId] = status.key
                 }
             }
+            val questionToolsExecuted = provList.isNotEmpty() || questionToolStatuses.isNotEmpty()
             stageRecords.add(
                 PipelineStageRecord(
                     stage = PipelineStage.TOOL_SELECTION_AND_EXECUTION,
-                    status = if (toolIdsUsed.isNotEmpty() || provList.isNotEmpty()) {
+                    status = if (questionToolsExecuted) {
                         PipelineStageStatus.EXECUTED
                     } else {
                         PipelineStageStatus.SKIPPED
                     },
                     questionIndex = index,
                     durationMs = 0L,
-                    reason = "tools_recorded=${provList.size}",
+                    reason = "tools_recorded=${provList.size};status_count=${questionToolStatuses.size}",
                 )
             )
 
