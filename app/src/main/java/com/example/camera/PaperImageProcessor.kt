@@ -6,10 +6,12 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import androidx.camera.core.ImageProxy
 import com.example.data.NormalizedRect
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -24,15 +26,53 @@ data class FrameAnalysisMetrics(
     val edgeDensity: Float,
     val dHashHex: String,
     val motionSignature: IntArray,
+    val contrastSpread: Int = 0,
+    val outerMarginEdgeDensity: Float = 0f,
+)
+
+enum class VisualInputQualityLevel {
+    GOOD,
+    FAIR,
+    LOW_QUALITY,
+}
+
+data class ImageQualityAssessment(
+    val width: Int,
+    val height: Int,
+    val sharpnessScore: Double,
+    val contrastSpread: Int,
+    val edgeDensity: Float,
+    val qualityLevel: VisualInputQualityLevel,
+    val isUnreadableLikely: Boolean,
+    val warnings: List<String> = emptyList(),
+)
+
+data class PreparedPaperImage(
+    val bitmap: Bitmap,
+    val originalBitmap: Bitmap,
+    val originalWidth: Int,
+    val originalHeight: Int,
+    val processedWidth: Int,
+    val processedHeight: Int,
+    val exifOrientationApplied: Int = ExifInterface.ORIENTATION_NORMAL,
+    val cropRegionInOriginal: NormalizedRect = NormalizedRect(0f, 0f, 1f, 1f),
+    val wasAdaptivelyCropped: Boolean = false,
+    val quality: ImageQualityAssessment,
 )
 
 object PaperImageProcessor {
 
-    private const val ANALYSIS_MAX_DIM = 144
+    private const val ANALYSIS_MAX_DIM = 192
     private const val SIGNATURE_W = 32
     private const val SIGNATURE_H = 24
-    private const val MAX_OUTPUT_DIMENSION = 1440
-    private const val JPEG_QUALITY = 82
+    internal const val MAX_OUTPUT_DIMENSION = 2048
+    internal const val JPEG_QUALITY = 92
+    private const val SAFE_CROP_PADDING = 0.06f
+    private const val MIN_CROP_CONTRAST_SPREAD = 35
+    private const val MIN_BORDER_CLEARANCE_FRACTION = 0.025f
+    private const val MARGIN_TILE_SIZE = 24
+    private const val MAX_MARGIN_TILE_ANOMALY_PIXELS = 6
+    private const val MAX_MARGIN_STRIP_ANOMALY_RATIO = 0.004f
 
     /**
      * Analyzes the Y-plane (luminance) of a CameraX ImageProxy in upright orientation.
@@ -82,7 +122,7 @@ object PaperImageProcessor {
     }
 
     /**
-     * Analyzes an upright Bitmap directly (used for Photo Picker imports & unit tests).
+     * Analyzes an upright Bitmap directly (used for Photo Picker imports, preparation, & unit tests).
      */
     fun analyzeBitmap(bitmap: Bitmap): FrameAnalysisMetrics {
         val scale = ANALYSIS_MAX_DIM.toFloat() / max(bitmap.width, bitmap.height).coerceAtLeast(1)
@@ -181,7 +221,6 @@ object PaperImageProcessor {
             null
         }
 
-        // Compute fill density and edge/text density inside the candidate paper rectangle.
         var fillDensity = 0f
         var sharpness = 0.0
         var edgeDensity = 0f
@@ -203,7 +242,7 @@ object PaperImageProcessor {
             fillDensity = brightInBox.toFloat() / boxArea
         }
 
-        // Laplacian variance (focus/sharpness) and Sobel edge ratio inside ROI.
+        // Laplacian variance (focus/sharpness) and edge ratio inside ROI.
         var lapSum = 0.0
         var lapSqSum = 0.0
         var edgeHits = 0
@@ -251,6 +290,12 @@ object PaperImageProcessor {
             else -> rawBounds?.takeIf { area >= 0.10f }
         }
 
+        val outerMarginEdgeDensity = if (finalBounds != null) {
+            computeOuterMarginEdgeDensity(luma, w, h, padBounds(finalBounds, SAFE_CROP_PADDING))
+        } else {
+            0f
+        }
+
         val visibilityScore = when {
             !paperFound -> (fillDensity * 0.4f + edgeDensity * 2.5f).coerceIn(0f, 0.55f)
             else -> (fillDensity * 0.65f + (area.coerceIn(0.2f, 0.9f)) * 0.25f + (edgeDensity * 2.5f).coerceIn(0f, 0.15f))
@@ -269,7 +314,264 @@ object PaperImageProcessor {
             edgeDensity = edgeDensity,
             dHashHex = dHashHex,
             motionSignature = signature,
+            contrastSpread = contrastSpread,
+            outerMarginEdgeDensity = outerMarginEdgeDensity,
         )
+    }
+
+    private fun computeOuterMarginEdgeDensity(
+        luma: IntArray,
+        w: Int,
+        h: Int,
+        paddedBox: NormalizedRect,
+    ): Float {
+        if (w < 6 || h < 6) return 0f
+        val leftPx = (paddedBox.left * w).toInt().coerceIn(1, w - 2)
+        val topPx = (paddedBox.top * h).toInt().coerceIn(1, h - 2)
+        val rightPx = (paddedBox.right * w).toInt().coerceIn(leftPx + 1, w - 2)
+        val bottomPx = (paddedBox.bottom * h).toInt().coerceIn(topPx + 1, h - 2)
+
+        var outerEdges = 0
+        var outerPixels = 0
+        for (y in 1 until h - 1) {
+            val rowOff = y * w
+            for (x in 1 until w - 1) {
+                val inside = x in leftPx..rightPx && y in topPx..bottomPx
+                if (!inside) {
+                    val idx = rowOff + x
+                    val gx = abs(luma[idx + 1] - luma[idx - 1])
+                    val gy = abs(luma[idx + w] - luma[idx - w])
+                    if (gx + gy > 36) outerEdges++
+                    outerPixels++
+                }
+            }
+        }
+        return if (outerPixels > 0) outerEdges.toFloat() / outerPixels else 0f
+    }
+
+    /**
+     * Prepares a captured/imported bitmap for Gemini visual understanding while:
+     * 1. Preserving the original upright bitmap cleanly (`originalBitmap`).
+     * 2. Only applying safe, padded adaptive cropping when high-confidence interior sheet bounds
+     *    are detected and EVERY outer margin strip at full resolution (up to 2048px) is proven
+     *    free of edge text, touching table borders, thin 1-2px diagram/circuit lines, and
+     *    handwritten margin annotations.
+     * 3. Preserving up to [MAX_OUTPUT_DIMENSION] (2048px) clarity without upscaling or distorting.
+     */
+    fun prepareImageForUnderstanding(
+        uprightBitmap: Bitmap,
+        exifOrientationApplied: Int = ExifInterface.ORIENTATION_NORMAL,
+        enableSafeAdaptiveCrop: Boolean = true,
+    ): PreparedPaperImage {
+        val originalNormalized = scaleDownPreservingReference(uprightBitmap, MAX_OUTPUT_DIMENSION)
+        val metrics = analyzeBitmap(originalNormalized)
+        val quality = assessImageQuality(originalNormalized, metrics)
+
+        val candidateBounds = metrics.bounds
+        val padded = candidateBounds?.let { padBounds(it, SAFE_CROP_PADDING) }
+        val hasSafeInteriorBounds = candidateBounds != null &&
+            candidateBounds.left >= MIN_BORDER_CLEARANCE_FRACTION &&
+            candidateBounds.top >= MIN_BORDER_CLEARANCE_FRACTION &&
+            candidateBounds.right <= (1f - MIN_BORDER_CLEARANCE_FRACTION) &&
+            candidateBounds.bottom <= (1f - MIN_BORDER_CLEARANCE_FRACTION)
+        val hasMeaningfulMargin = padded != null && (
+            padded.left >= 0.08f || padded.top >= 0.08f ||
+                (1f - padded.right) >= 0.08f || (1f - padded.bottom) >= 0.08f
+            )
+        val safeCropBox = if (enableSafeAdaptiveCrop &&
+            metrics.paperFound &&
+            metrics.contrastSpread >= MIN_CROP_CONTRAST_SPREAD &&
+            metrics.visibilityScore >= 0.60f &&
+            hasSafeInteriorBounds &&
+            padded != null &&
+            hasMeaningfulMargin &&
+            padded.area in 0.25f..0.88f &&
+            areAllOuterStripsEmptyAtFullRes(originalNormalized, padded)
+        ) {
+            padded
+        } else {
+            null
+        }
+
+        val (processedBitmap, finalCropRect, cropped) = if (safeCropBox != null) {
+            val cropX = (safeCropBox.left * originalNormalized.width).toInt().coerceIn(0, originalNormalized.width - 1)
+            val cropY = (safeCropBox.top * originalNormalized.height).toInt().coerceIn(0, originalNormalized.height - 1)
+            val cropW = ((safeCropBox.right * originalNormalized.width).toInt() - cropX)
+                .coerceIn(1, originalNormalized.width - cropX)
+            val cropH = ((safeCropBox.bottom * originalNormalized.height).toInt() - cropY)
+                .coerceIn(1, originalNormalized.height - cropY)
+            if (cropW >= 32 && cropH >= 32) {
+                val croppedBmp = Bitmap.createBitmap(originalNormalized, cropX, cropY, cropW, cropH)
+                Triple(croppedBmp, safeCropBox, true)
+            } else {
+                Triple(originalNormalized, NormalizedRect(0f, 0f, 1f, 1f), false)
+            }
+        } else {
+            Triple(originalNormalized, NormalizedRect(0f, 0f, 1f, 1f), false)
+        }
+
+        return PreparedPaperImage(
+            bitmap = processedBitmap,
+            originalBitmap = originalNormalized,
+            originalWidth = originalNormalized.width,
+            originalHeight = originalNormalized.height,
+            processedWidth = processedBitmap.width,
+            processedHeight = processedBitmap.height,
+            exifOrientationApplied = exifOrientationApplied,
+            cropRegionInOriginal = finalCropRect,
+            wasAdaptivelyCropped = cropped,
+            quality = quality,
+        )
+    }
+
+    fun assessImageQuality(
+        bitmap: Bitmap,
+        metrics: FrameAnalysisMetrics = analyzeBitmap(bitmap),
+    ): ImageQualityAssessment {
+        val w = bitmap.width
+        val h = bitmap.height
+        val minDim = min(w, h)
+        val warnings = mutableListOf<String>()
+
+        if (minDim < 240) {
+            warnings.add("Image resolution is very small (${w}x${h}); small symbols or cells may be hard to read.")
+        }
+        if (metrics.sharpnessScore < 18.0 && metrics.edgeDensity < 0.01f) {
+            warnings.add("Image appears heavily blurred or lacks readable text/line contrast.")
+        }
+        if (metrics.contrastSpread < 10 && metrics.edgeDensity < 0.01f) {
+            warnings.add("Very low contrast detected; faint text or lines may be unreadable.")
+        }
+
+        val qualityLevel = when {
+            warnings.size >= 2 || (minDim < 120 && metrics.edgeDensity < 0.01f) -> VisualInputQualityLevel.LOW_QUALITY
+            warnings.isNotEmpty() || metrics.sharpnessScore < 45.0 -> VisualInputQualityLevel.FAIR
+            else -> VisualInputQualityLevel.GOOD
+        }
+
+        return ImageQualityAssessment(
+            width = w,
+            height = h,
+            sharpnessScore = metrics.sharpnessScore,
+            contrastSpread = metrics.contrastSpread,
+            edgeDensity = metrics.edgeDensity,
+            qualityLevel = qualityLevel,
+            isUnreadableLikely = qualityLevel == VisualInputQualityLevel.LOW_QUALITY,
+            warnings = warnings,
+        )
+    }
+
+    private fun padBounds(rect: NormalizedRect, pad: Float): NormalizedRect =
+        NormalizedRect(
+            left = (rect.left - pad).coerceIn(0f, 1f),
+            top = (rect.top - pad).coerceIn(0f, 1f),
+            right = (rect.right + pad).coerceIn(0f, 1f),
+            bottom = (rect.bottom + pad).coerceIn(0f, 1f),
+        )
+
+    /**
+     * Inspects each of the four outer margin strips independently at full normalized resolution
+     * (`originalNormalized`, up to 2048px) using 24x24px localized tiles so that even a 1px thin
+     * circuit line, small edge text, touching table border, or faint handwritten margin note
+     * on ANY single side aborts cropping safely rather than being diluted by downscaling or averaging.
+     */
+    private fun areAllOuterStripsEmptyAtFullRes(
+        bitmap: Bitmap,
+        paddedBox: NormalizedRect,
+    ): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) return false
+
+        val cropLeft = (paddedBox.left * w).toInt().coerceIn(0, w - 1)
+        val cropTop = (paddedBox.top * h).toInt().coerceIn(0, h - 1)
+        val cropRight = (paddedBox.right * w).toInt().coerceIn(cropLeft + 1, w)
+        val cropBottom = (paddedBox.bottom * h).toInt().coerceIn(cropTop + 1, h)
+
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val luma = IntArray(w * h)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            luma[i] = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+        }
+
+        // Check each cropped strip independently:
+        if (cropTop > 0 && !isStripEmpty(luma, w, h, 0, 0, w, cropTop)) return false
+        if (cropBottom < h && !isStripEmpty(luma, w, h, 0, cropBottom, w, h)) return false
+        if (cropLeft > 0 && !isStripEmpty(luma, w, h, 0, cropTop, cropLeft, cropBottom)) return false
+        if (cropRight < w && !isStripEmpty(luma, w, h, cropRight, cropTop, w, cropBottom)) return false
+
+        return true
+    }
+
+    private fun isStripEmpty(
+        luma: IntArray,
+        w: Int,
+        h: Int,
+        xStart: Int,
+        yStart: Int,
+        xEnd: Int,
+        yEnd: Int,
+    ): Boolean {
+        val stripW = xEnd - xStart
+        val stripH = yEnd - yStart
+        if (stripW <= 0 || stripH <= 0) return true
+
+        val hist = IntArray(256)
+        var total = 0
+        for (y in yStart until yEnd) {
+            val rowOff = y * w
+            for (x in xStart until xEnd) {
+                hist[luma[rowOff + x]]++
+                total++
+            }
+        }
+        if (total == 0) return true
+
+        var median = 0
+        var acc = 0
+        val half = total / 2
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc >= half) {
+                median = v
+                break
+            }
+        }
+
+        val tilesX = ((stripW + MARGIN_TILE_SIZE - 1) / MARGIN_TILE_SIZE).coerceAtLeast(1)
+        val tilesY = ((stripH + MARGIN_TILE_SIZE - 1) / MARGIN_TILE_SIZE).coerceAtLeast(1)
+        val tileHits = IntArray(tilesX * tilesY)
+        var totalAnomalies = 0
+
+        for (y in yStart until yEnd) {
+            val rowOff = y * w
+            val nextYOff = min(y + 1, h - 1) * w
+            val ty = ((y - yStart) / MARGIN_TILE_SIZE).coerceIn(0, tilesY - 1)
+            for (x in xStart until xEnd) {
+                val idx = rowOff + x
+                val c = luma[idx]
+                val nextX = if (x + 1 < w) luma[idx + 1] else c
+                val nextY = luma[nextYOff + x]
+                val isEdge = abs(nextX - c) >= 22 || abs(nextY - c) >= 22
+                val isInkOutlier = abs(c - median) >= 28
+                if (isEdge || isInkOutlier) {
+                    totalAnomalies++
+                    val tx = ((x - xStart) / MARGIN_TILE_SIZE).coerceIn(0, tilesX - 1)
+                    val tileIdx = ty * tilesX + tx
+                    tileHits[tileIdx]++
+                    if (tileHits[tileIdx] > MAX_MARGIN_TILE_ANOMALY_PIXELS) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return (totalAnomalies.toFloat() / total) <= MAX_MARGIN_STRIP_ANOMALY_RATIO
     }
 
     /**
@@ -373,34 +675,34 @@ object PaperImageProcessor {
     }
 
     fun imageProxyToUprightBitmap(imageProxy: ImageProxy): Bitmap? {
+        var exifOrientation = ExifInterface.ORIENTATION_NORMAL
         val bitmap = when (imageProxy.format) {
             ImageFormat.JPEG -> {
-                val buffer = imageProxy.planes[0].buffer
+                val buffer = imageProxy.planes[0].buffer.duplicate()
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                exifOrientation = readExifOrientationFromBytes(bytes)
+                decodeSampledFromBytes(bytes, MAX_OUTPUT_DIMENSION)
             }
             else -> imageProxy.toBitmap()
         } ?: return null
 
-        val rotation = imageProxy.imageInfo.rotationDegrees
-        val rotated = if (rotation != 0) {
-            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-            val result = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-            if (result !== bitmap) bitmap.recycle()
-            result
-        } else {
-            bitmap
+        val rotation = ((imageProxy.imageInfo.rotationDegrees % 360) + 360) % 360
+        val oriented = when {
+            rotation != 0 -> rotateBitmap(bitmap, rotation.toFloat())
+            exifOrientation != ExifInterface.ORIENTATION_NORMAL -> applyExifTransform(bitmap, exifOrientation)
+            else -> bitmap
         }
 
-        return scaleDownIfNeeded(rotated, MAX_OUTPUT_DIMENSION)
+        return scaleDownIfNeeded(oriented, MAX_OUTPUT_DIMENSION)
     }
 
     fun decodeUriToScaledBitmap(context: Context, uri: Uri): Bitmap? {
-        return try {
-            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val imageDecoderAttempt = try {
+                // ImageDecoder automatically applies EXIF orientation across API 28+.
                 val source = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val decoded = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     val maxDim = max(info.size.width, info.size.height)
                     if (maxDim > MAX_OUTPUT_DIMENSION) {
@@ -411,16 +713,153 @@ object PaperImageProcessor {
                         )
                     }
                 }
-            } else {
-                @Suppress("DEPRECATION")
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
-                }
+                scaleDownIfNeeded(decoded, MAX_OUTPUT_DIMENSION)
+            } catch (_: Throwable) {
+                null
+            }
+            if (imageDecoderAttempt != null) {
+                return imageDecoderAttempt
+            }
+        }
+        return decodeUriToScaledBitmapLegacy(context, uri, MAX_OUTPUT_DIMENSION)
+    }
+
+    internal fun decodeUriToScaledBitmapLegacy(
+        context: Context,
+        uri: Uri,
+        maxDim: Int = MAX_OUTPUT_DIMENSION,
+    ): Bitmap? {
+        return try {
+            // API 24-27: BitmapFactory does NOT apply EXIF orientation automatically.
+            val exifOrientation = readExifOrientationFromUri(context, uri)
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+            val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDim)
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
             } ?: return null
-            scaleDownIfNeeded(raw, MAX_OUTPUT_DIMENSION)
+            val upright = applyExifTransform(raw, exifOrientation)
+            scaleDownIfNeeded(upright, maxDim)
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun decodeBitmapFromBytesWithExif(
+        bytes: ByteArray,
+        maxDim: Int = MAX_OUTPUT_DIMENSION,
+    ): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val exifOrientation = readExifOrientationFromBytes(bytes)
+        val raw = decodeSampledFromBytes(bytes, maxDim) ?: return null
+        val upright = applyExifTransform(raw, exifOrientation)
+        return scaleDownIfNeeded(upright, maxDim)
+    }
+
+    fun decodeFileToScaledBitmap(
+        path: String,
+        maxDim: Int = MAX_OUTPUT_DIMENSION,
+    ): Bitmap? {
+        return try {
+            val file = File(path)
+            if (!file.exists()) return null
+            val exifOrientation = try {
+                ExifInterface(path).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } catch (_: Exception) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, boundsOpts)
+            val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDim)
+            val raw = BitmapFactory.decodeFile(
+                path,
+                BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            ) ?: return null
+            val upright = applyExifTransform(raw, exifOrientation)
+            scaleDownIfNeeded(upright, maxDim)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun readExifOrientationFromBytes(bytes: ByteArray): Int = try {
+        ByteArrayInputStream(bytes).use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    fun readExifOrientationFromUri(context: Context, uri: Uri): Int = try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    fun applyExifTransform(bitmap: Bitmap, exifOrientation: Int): Bitmap {
+        val matrix = Matrix()
+        var hasTransform = true
+        when (exifOrientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            else -> hasTransform = false
+        }
+        if (!hasTransform) return bitmap
+        val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (transformed !== bitmap) bitmap.recycle()
+        return transformed
+    }
+
+    private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
+        val matrix = Matrix().apply { postRotate(degrees) }
+        val result = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (result !== bitmap) bitmap.recycle()
+        return result
+    }
+
+    private fun decodeSampledFromBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val sampleSize = computeInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDim)
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+    }
+
+    internal fun computeInSampleSize(width: Int, height: Int, targetMaxDim: Int): Int {
+        var inSampleSize = 1
+        val maxActual = max(width, height)
+        if (maxActual > targetMaxDim && targetMaxDim > 0) {
+            var half = maxActual / 2
+            while ((half / inSampleSize) >= targetMaxDim) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
     }
 
     fun scaleDownIfNeeded(bitmap: Bitmap, maxDim: Int = MAX_OUTPUT_DIMENSION): Bitmap {
@@ -432,6 +871,15 @@ object PaperImageProcessor {
         val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         if (scaled !== bitmap) bitmap.recycle()
         return scaled
+    }
+
+    private fun scaleDownPreservingReference(bitmap: Bitmap, maxDim: Int): Bitmap {
+        val currentMax = max(bitmap.width, bitmap.height)
+        if (currentMax <= maxDim) return bitmap
+        val ratio = maxDim.toFloat() / currentMax
+        val targetW = (bitmap.width * ratio).toInt().coerceAtLeast(1)
+        val targetH = (bitmap.height * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
     }
 
     fun saveCaptureJpeg(context: Context, bitmap: Bitmap, fileNameKey: String): String? {

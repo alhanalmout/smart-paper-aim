@@ -34,6 +34,7 @@ private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val MAX_OUTPUT_TOKENS = 8192
+private const val MAX_MATH_CORRECTION_ATTEMPTS = 1
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -93,6 +94,9 @@ internal enum class SolverAttemptMode(val modelName: String) {
     PRIMARY_ADAPTIVE(PRIMARY_MODEL),
     FALLBACK_MODEL_ADAPTIVE(FALLBACK_MODEL),
     PRIMARY_BASIC_SCHEMA(PRIMARY_MODEL),
+    PRIMARY_MATH_CORRECTION(PRIMARY_MODEL),
+    PRIMARY_PROGRAMMING_CORRECTION(PRIMARY_MODEL),
+    PRIMARY_VISUAL_CORRECTION(PRIMARY_MODEL),
 }
 
 internal data class SolverStreamOutcome(
@@ -102,15 +106,33 @@ internal data class SolverStreamOutcome(
     val stoppedByException: Boolean = false,
 )
 
+internal data class ParsedAndValidatedSolution(
+    val result: PaperSolutionResult,
+    val validations: List<MathValidationResult>,
+    val programmingValidations: List<ProgrammingValidationResult> = emptyList(),
+    val visualValidations: List<VisualUnderstandingResult> = emptyList(),
+)
+
 internal sealed interface StopAction {
     data object RetryWithBasicSchema : StopAction
     data class Fail(val message: String) : StopAction
 }
 
 class GeminiPaperSolver internal constructor(
+    private val codeExecutionSandbox: CodeExecutionSandbox = NoOpCodeExecutionSandbox,
     private val customAttemptRunner: (suspend (SolverAttemptMode, Content, (String) -> Unit) -> SolverStreamOutcome)?,
 ) {
-    constructor() : this(customAttemptRunner = null)
+    constructor() : this(
+        codeExecutionSandbox = NoOpCodeExecutionSandbox,
+        customAttemptRunner = null,
+    )
+
+    internal constructor(
+        customAttemptRunner: (suspend (SolverAttemptMode, Content, (String) -> Unit) -> SolverStreamOutcome)?,
+    ) : this(
+        codeExecutionSandbox = NoOpCodeExecutionSandbox,
+        customAttemptRunner = customAttemptRunner,
+    )
 
     private val basicQuestionSchema: Schema = Schema.obj(
         properties = mapOf(
@@ -249,6 +271,232 @@ class GeminiPaperSolver internal constructor(
         )
     )
 
+    private val variableCoefficientSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "variable" to Schema.string(description = "Variable name such as x, y, x1, or x2"),
+            "coefficient" to Schema.double(description = "Numeric coefficient or coordinate value"),
+        )
+    )
+
+    private val variableValueSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "variable" to Schema.string(description = "Variable name such as x, y, x1, or x2"),
+            "value" to Schema.double(description = "Numeric coordinate value"),
+        )
+    )
+
+    private val mathPointSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "label" to Schema.string(description = "Point or step label such as A, Step 1, or Optimal"),
+            "role" to Schema.enumeration(
+                values = listOf("feasible", "infeasible", "corner", "edge_adjacent", "simplex_step", "optimal", "candidate"),
+                description = "Role of this point in the solution"
+            ),
+            "stepOrder" to Schema.integer(description = "1-based step index when representing a Simplex path"),
+            "coordinates" to Schema.array(
+                items = variableValueSchema,
+                description = "Exact numeric coordinate values at this point"
+            ),
+            "reportedObjective" to Schema.double(description = "Calculated objective value Z at this point"),
+            "claimedFeasible" to Schema.boolean(description = "Whether the solution treats this point as feasible"),
+        ),
+        optionalProperties = listOf("label", "role", "stepOrder", "reportedObjective", "claimedFeasible"),
+    )
+
+    private val mathVerificationSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "problemKind" to Schema.enumeration(
+                values = listOf("linear_programming", "graphical_method", "simplex_method", "general_math", "other"),
+                description = "Exact math verification category"
+            ),
+            "objective" to Schema.obj(
+                properties = mapOf(
+                    "sense" to Schema.enumeration(values = listOf("max", "min")),
+                    "coefficients" to Schema.array(items = variableCoefficientSchema),
+                    "constant" to Schema.double(),
+                ),
+                optionalProperties = listOf("constant"),
+            ),
+            "nonNegativeVariables" to Schema.array(
+                items = Schema.string(),
+                description = "Decision variables constrained by >= 0"
+            ),
+            "assumeNonNegative" to Schema.boolean(),
+            "constraints" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "label" to Schema.string(),
+                        "terms" to Schema.array(items = variableCoefficientSchema),
+                        "relation" to Schema.enumeration(values = listOf("<=", ">=", "=")),
+                        "rhs" to Schema.double(),
+                    ),
+                    optionalProperties = listOf("label"),
+                )
+            ),
+            "candidatePoints" to Schema.array(
+                items = mathPointSchema,
+                description = "All corner points or Simplex trajectory points evaluated"
+            ),
+            "reportedFinalPoint" to mathPointSchema,
+        ),
+        optionalProperties = listOf(
+            "objective", "nonNegativeVariables", "assumeNonNegative",
+            "constraints", "candidatePoints", "reportedFinalPoint"
+        ),
+    )
+
+    private val programmingVerificationSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "taskKind" to Schema.enumeration(
+                values = listOf("code_implementation", "debug_fix", "output_trace", "theory_explanation", "other"),
+                description = "Exact programming question category"
+            ),
+            "targetLanguage" to Schema.string(
+                description = "Programming language required by the question such as java, cpp, python, kotlin, csharp"
+            ),
+            "requiredClasses" to Schema.array(
+                items = Schema.string(),
+                description = "Names of classes required by the prompt (e.g., Employee, Circle)"
+            ),
+            "requiredMethods" to Schema.array(
+                items = Schema.string(),
+                description = "Specific method/function names requested (e.g., getArea, getDiameter)"
+            ),
+            "requiredConstructorCount" to Schema.integer(
+                description = "Number of constructors requested if specified (e.g., 3)"
+            ),
+            "requiresMainMethod" to Schema.boolean(
+                description = "True when prompt asks for main()/driver code or instantiating objects"
+            ),
+            "sourceDataTable" to Schema.obj(
+                properties = mapOf(
+                    "headers" to Schema.array(items = Schema.string()),
+                    "rows" to Schema.array(
+                        items = Schema.obj(
+                            properties = mapOf(
+                                "cells" to Schema.array(items = Schema.string())
+                            )
+                        )
+                    ),
+                    "unreadableCellsPresent" to Schema.boolean(),
+                    "unreadableDetails" to Schema.string(),
+                ),
+                optionalProperties = listOf("unreadableCellsPresent", "unreadableDetails"),
+            ),
+            "expectedOutput" to Schema.string(
+                description = "Expected program output separated from source code and explanation"
+            ),
+            "missingInputs" to Schema.array(
+                items = Schema.string(),
+                description = "Any missing/unclear inputs for which placeholders were used instead of guessing"
+            ),
+        ),
+        optionalProperties = listOf(
+            "targetLanguage", "requiredClasses", "requiredMethods",
+            "requiredConstructorCount", "requiresMainMethod",
+            "sourceDataTable", "expectedOutput", "missingInputs",
+        ),
+    )
+
+    private val visualElementSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "readingOrder" to Schema.integer(description = "1-based reading order across the page"),
+            "kind" to Schema.enumeration(
+                values = listOf(
+                    "question_text",
+                    "mathematical_formula",
+                    "table",
+                    "chart",
+                    "diagram",
+                    "code",
+                    "handwritten_annotation",
+                    "figure_illustration",
+                    "other",
+                ),
+                description = "Visual content category observed in the image"
+            ),
+            "confidence" to Schema.enumeration(
+                values = listOf(
+                    "clear",
+                    "low_confidence",
+                    "unreadable",
+                    "cropped_incomplete",
+                    "ambiguous_conflicting",
+                ),
+                description = "Extraction confidence for this visual region"
+            ),
+            "label" to Schema.string(description = "Short identifier such as Table 1, Circuit Diagram, or Q2"),
+            "linkedQuestionNumber" to Schema.string(description = "Question number this element belongs to"),
+            "referencedElementLabels" to Schema.array(
+                items = Schema.string(),
+                description = "Labels of linked tables/diagrams referenced by this element"
+            ),
+            "note" to Schema.string(description = "Concise note if faint, handwritten, cropped, or ambiguous"),
+        ),
+        optionalProperties = listOf("label", "linkedQuestionNumber", "referencedElementLabels", "note"),
+    )
+
+    private val extractedTableSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(description = "Original table caption or title if shown"),
+            "linkedQuestionNumber" to Schema.string(description = "Question number associated with this table"),
+            "headers" to Schema.array(items = Schema.string(), description = "Exact column headers in order"),
+            "rows" to Schema.array(
+                description = "Every table row in original order, preserving empty cells as empty strings and unclear cells as [UNREADABLE]",
+                items = Schema.obj(
+                    properties = mapOf(
+                        "cells" to Schema.array(items = Schema.string())
+                    )
+                )
+            ),
+            "mergedCellNotes" to Schema.array(
+                items = Schema.string(),
+                description = "Descriptions of any merged header/body cells observed"
+            ),
+            "unreadableCellsPresent" to Schema.boolean(description = "True if any cell is unreadable or unclear"),
+            "hasCroppedBorder" to Schema.boolean(description = "True if table edges appear cropped or cut off"),
+        ),
+        optionalProperties = listOf(
+            "title", "linkedQuestionNumber", "mergedCellNotes",
+            "unreadableCellsPresent", "hasCroppedBorder",
+        ),
+    )
+
+    private val visualExtractionSchema: Schema = Schema.obj(
+        properties = mapOf(
+            "overallUncertainty" to Schema.enumeration(
+                values = listOf(
+                    "clear",
+                    "low_confidence",
+                    "unreadable",
+                    "cropped_incomplete",
+                    "ambiguous_conflicting",
+                ),
+                description = "Overall visual clarity of this question region"
+            ),
+            "uncertaintyReason" to Schema.string(
+                description = "Specific explanation of any blur, small text, cropped margin, or illegible cells"
+            ),
+            "canProceedWithReliableData" to Schema.boolean(
+                description = "True if enough reliable values exist to solve partially or completely without guessing"
+            ),
+            "visualElements" to Schema.array(
+                items = visualElementSchema,
+                description = "Visual elements belonging to this question in original reading order"
+            ),
+            "tables" to Schema.array(
+                items = extractedTableSchema,
+                description = "Exact structured tables observed in the image with full row/column fidelity"
+            ),
+        ),
+        optionalProperties = listOf(
+            "uncertaintyReason",
+            "canProceedWithReliableData",
+            "visualElements",
+            "tables",
+        ),
+    )
+
     internal val adaptiveSolutionSchema: Schema = Schema.obj(
         properties = mapOf(
             "summaryTitle" to Schema.string(
@@ -309,8 +557,17 @@ class GeminiPaperSolver internal constructor(
                             items = adaptiveBlockSchema,
                             description = "Optional adaptive structured solution blocks chosen dynamically per question"
                         ),
+                        "mathVerification" to mathVerificationSchema,
+                        "programmingVerification" to programmingVerificationSchema,
+                        "visualExtraction" to visualExtractionSchema,
                     ),
-                    optionalProperties = listOf("questionType", "blocks"),
+                    optionalProperties = listOf(
+                        "questionType",
+                        "blocks",
+                        "mathVerification",
+                        "programmingVerification",
+                        "visualExtraction",
+                    ),
                 )
             ),
         )
@@ -319,32 +576,47 @@ class GeminiPaperSolver internal constructor(
     private val systemPrompt = content {
         text(
             """
-            You are Smart Paper AI, an expert academic tutor specializing in mathematics, physics,
-            programming, CPU scheduling, networking, chemistry, biology, multiple-choice questions,
-            and general coursework.
-            Carefully examine the photographed worksheet image and solve every clearly readable question.
-            Rules:
-            - Always populate `questionNumber`, `questionText`, `finalAnswer`, `steps`, and `confidenceNote`
-              accurately for every question.
-            - Optionally populate `questionType` and `blocks` by dynamically choosing ONLY the block
-              types that genuinely match each question's content (you may combine multiple block types
-              in one answer):
-              * CPU Scheduling: use `gantt` (ONLY when concrete start/end intervals exist) and `table`
-                for metrics (waiting/turnaround times), plus `paragraph` or `list`.
-              * Mathematics: use `formula` with clean LaTeX (`\frac`, `\sqrt`, `\int`, `\begin{pmatrix}...\end{pmatrix}`,
-                without `$$`) and logical derivation blocks.
-              * Physics / Networking: use `substitution` (`law`, `substitution`, `result`, `unit`) and `formula`.
-              * Programming: use `code` (`language`, `code` without backtick fences) and `paragraph`/`list` explanation.
-              * Multiple Choice: use `mcq` (`options` with `isCorrect: true` on the chosen answer) and `explanation`.
-              * Theoretical questions: use `heading`, `paragraph`, `list`, and `callout`.
-            - STRICT RULE: Never fabricate `gantt` segments, `chart` points, `table` rows, or `formula`
-              blocks when the question does not contain real values or need them. Never force a fixed
-              template onto every question.
-            - Support both Arabic and English natively. If the page is in Arabic (or if requested ARABIC),
-              write explanations, headings, and final answers clearly in Arabic while keeping LaTeX math,
-              units, and source code accurate.
-            - If the image contains no readable academic question, return one entry in `questions`
-              explaining what is visible and asking the user to position the paper more clearly.
+            You are Smart Paper AI, a general-purpose academic visual understanding and tutoring engine
+            across mathematics, physics, electrical circuits, chemistry, biology, programming, CPU scheduling,
+            networking, multiple-choice, and general coursework.
+            Follow a disciplined 4-stage pipeline for every photographed or scanned page:
+            1) Visual Content Extraction (`visualExtraction`):
+               - Examine printed text, handwritten notes/annotations, small subscripts/superscripts, fractions,
+                 matrices, tables, charts/plots, geometric figures, electrical circuits, flowcharts, and multiple
+                 independent questions in natural reading order.
+               - Do NOT assume the page is only mathematics or only programming; identify actual visual elements.
+               - Tables: extract EVERY row, EVERY column, headers, empty cells (`""`), merged cell notes, and
+                 preserve original row/column order in BOTH `visualExtraction.tables` and a `table` block.
+                 NEVER drop, reorder, or fabricate cells. If a cell cannot be read reliably, write `[UNREADABLE]`
+                 in its exact cell position and set `unreadableCellsPresent: true`. NEVER claim complete table
+                 extraction when `[UNREADABLE]` cells or cropped borders exist.
+               - Uncertainty: classify clarity honestly (`clear`, `low_confidence`, `unreadable`,
+                 `cropped_incomplete`, `ambiguous_conflicting`). If critical symbols or edges are cropped or
+                 unreadable, DO NOT guess them; state the exact limitation in `confidenceNote` and `finalAnswer`.
+                 If reliable parts still allow partial solving, proceed on verified data while noting what is missing.
+            2) Content Structuring (`blocks`):
+               - Group each question with its linked tables, diagrams, charts, or formulas in reading order.
+               - Preserve references between question text and any table/diagram below it without duplicating
+                 the full `questionText` verbatim inside every solution block.
+               - Diagrams / circuits / figures: summarize key labeled components, nodes, connections, or values
+                 in structured `paragraph`, `list`, `table`, or `callout` blocks without inventing missing labels.
+            3) Problem Understanding (`questionType`, domain identification) and 4) Problem Solving:
+               - Always populate `questionNumber`, `questionText`, `finalAnswer`, `steps`, and `confidenceNote`.
+               - CPU Scheduling: `gantt` (ONLY when concrete start/end intervals exist) and `table` for metrics.
+               - Mathematics: `formula` with clean LaTeX (`\frac`, `\sqrt`, `\int`, `\begin{pmatrix}...\end{pmatrix}`,
+                 without `$$`) and logical derivation blocks.
+               - Linear Programming / Graphical / Simplex: ALWAYS populate `mathVerification` (`objective`,
+                 all `constraints`, `nonNegativeVariables`, every evaluated `candidatePoints`, `reportedFinalPoint`).
+                 Check every constraint and non-negativity before calling any point feasible.
+               - Physics / Circuits / Networking: `substitution` (`law`, `substitution`, `result`, `unit`) and `formula`.
+               - Programming: distinguish `code_implementation`, `debug_fix`, `output_trace`, `theory_explanation`,
+                 and populate `programmingVerification`. Generate complete compilable code in requested language
+                 with all requested classes, constructors, getters/setters, methods, `main`, and bound table rows.
+               - Multiple Choice: `mcq` (`options` with `isCorrect: true`) and `explanation`.
+            - STRICT RULE: Never fabricate `gantt`, `chart`, `table`, or missing values. Support Arabic and
+              English natively (keep LaTeX, code identifiers, and numeric units accurate).
+            - If the image is too blurry, cropped, or contains no readable question, explain clearly what is
+              unreadable or missing instead of guessing.
             """.trimIndent()
         )
     }
@@ -383,7 +655,10 @@ class GeminiPaperSolver internal constructor(
     }
 
     private fun modelFor(mode: SolverAttemptMode): GenerativeModel = when (mode) {
-        SolverAttemptMode.PRIMARY_ADAPTIVE -> primaryAdaptiveModel
+        SolverAttemptMode.PRIMARY_ADAPTIVE,
+        SolverAttemptMode.PRIMARY_MATH_CORRECTION,
+        SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION,
+        SolverAttemptMode.PRIMARY_VISUAL_CORRECTION -> primaryAdaptiveModel
         SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE -> fallbackAdaptiveModel
         SolverAttemptMode.PRIMARY_BASIC_SCHEMA -> primaryBasicModel
     }
@@ -393,19 +668,33 @@ class GeminiPaperSolver internal constructor(
         preferredLanguage: PreferredLanguage,
         onProgress: (String) -> Unit = {},
     ): Result<PaperSolutionResult> {
+        val preparedImage = com.example.camera.PaperImageProcessor.prepareImageForUnderstanding(bitmap)
+        val processedBitmap = preparedImage.bitmap
+        val effectiveImageQuality = if (bitmap.width >= 32 && bitmap.height >= 32) {
+            preparedImage.quality
+        } else {
+            null
+        }
+
         val languageDirective = when (preferredLanguage) {
             PreferredLanguage.AUTO -> "Respond in the same language as the worksheet (Arabic or English)."
             PreferredLanguage.ENGLISH -> "Write the summaryTitle, question explanations, steps, and final answers in English."
             PreferredLanguage.ARABIC -> "اكتب العنوان والشرح والخطوات والإجابة النهائية باللغة العربية الواضحة مع الحفاظ على الرموز الرياضية أو الأكواد البرمجية بدقة."
         }
 
+        val qualityHint = if (effectiveImageQuality?.warnings?.isNotEmpty() == true) {
+            " Note: ${effectiveImageQuality.warnings.joinToString(" ")} Mark any uncertain or illegible symbols explicitly as [UNREADABLE] without guessing."
+        } else {
+            ""
+        }
+
         val adaptivePrompt = content {
-            image(bitmap)
-            text("Transcribe and solve all questions visible on this paper. $languageDirective")
+            image(processedBitmap)
+            text("Extract all visual content accurately, preserve table rows/columns and reading order, and solve all readable questions. $languageDirective$qualityHint")
         }
 
         val basicRetryPrompt = content {
-            image(bitmap)
+            image(processedBitmap)
             text(
                 "Transcribe and solve all questions visible on this paper using concise `finalAnswer` " +
                     "and `steps` only (omit `blocks`). $languageDirective"
@@ -425,6 +714,7 @@ class GeminiPaperSolver internal constructor(
                     action = stopReasonAction,
                     basicPrompt = basicRetryPrompt,
                     onProgress = onProgress,
+                    imageQuality = effectiveImageQuality,
                 )
             }
 
@@ -432,18 +722,32 @@ class GeminiPaperSolver internal constructor(
                 return Result.failure(IllegalStateException("Gemini returned an empty response."))
             }
 
-            val parsed = try {
-                parseSolutionJson(primaryOutcome.text, primaryOutcome.modelUsed)
+            val parsedOutcome = try {
+                parseAndValidateSolutionJson(
+                    rawJson = primaryOutcome.text,
+                    modelUsed = primaryOutcome.modelUsed,
+                    codeExecutionSandbox = codeExecutionSandbox,
+                    imageQuality = effectiveImageQuality,
+                )
             } catch (parseErr: Exception) {
                 Log.w(TAG, "Primary structured JSON parse failed; attempting basic schema fallback", parseErr)
                 return retryWithBasicSchema(
                     basicPrompt = basicRetryPrompt,
                     reasonLabel = "Structured response was incomplete; retrying compact format…",
                     onProgress = onProgress,
+                    imageQuality = effectiveImageQuality,
                 )
             }
 
-            Result.success(parsed)
+            val finalValidated = verifyAndCorrectIfNeeded(
+                bitmap = processedBitmap,
+                languageDirective = languageDirective,
+                initialOutcome = parsedOutcome,
+                onProgress = onProgress,
+                imageQuality = effectiveImageQuality,
+            )
+
+            Result.success(finalValidated)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Gemini solving timed out after fallback attempt", e)
             Result.failure(IllegalStateException("Solving timed out. Check your connection and tap Retry."))
@@ -456,6 +760,7 @@ class GeminiPaperSolver internal constructor(
                     basicPrompt = basicRetryPrompt,
                     reasonLabel = "Switching to compatibility schema…",
                     onProgress = onProgress,
+                    imageQuality = effectiveImageQuality,
                 )
             }
             Log.e(TAG, "Gemini solving failed", e)
@@ -466,6 +771,102 @@ class GeminiPaperSolver internal constructor(
                 )
             )
         }
+    }
+
+    private suspend fun verifyAndCorrectIfNeeded(
+        bitmap: Bitmap,
+        languageDirective: String,
+        initialOutcome: ParsedAndValidatedSolution,
+        onProgress: (String) -> Unit,
+        imageQuality: com.example.camera.ImageQualityAssessment? = null,
+    ): PaperSolutionResult {
+        val invalidMathPairs = initialOutcome.result.questions.zip(initialOutcome.validations)
+            .filter { (_, v) -> v.status == MathValidationStatus.INVALID }
+
+        val invalidProgrammingPairs = initialOutcome.result.questions.zip(initialOutcome.programmingValidations)
+            .filter { (_, v) -> v.status == ProgrammingValidationStatus.INVALID }
+
+        val invalidVisualPairs = initialOutcome.result.questions.zip(initialOutcome.visualValidations)
+            .filter { (_, v) -> v.status == VisualValidationStatus.REQUIRES_CORRECTION }
+
+        if (invalidMathPairs.isEmpty() && invalidProgrammingPairs.isEmpty() && invalidVisualPairs.isEmpty()) {
+            return applyValidationAnnotations(initialOutcome)
+        }
+
+        val correctionMode = when {
+            invalidMathPairs.isNotEmpty() -> SolverAttemptMode.PRIMARY_MATH_CORRECTION
+            invalidProgrammingPairs.isNotEmpty() -> SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION
+            else -> SolverAttemptMode.PRIMARY_VISUAL_CORRECTION
+        }
+
+        val instructionText = buildString {
+            if (invalidMathPairs.isNotEmpty()) {
+                val failureDetails = invalidMathPairs.joinToString("\n") { (q, v) ->
+                    "- ${q.number}: ${v.summaryMessage}"
+                }
+                appendLine("Mathematical verification rejected part of your previous Linear Programming / Simplex solution because of these exact errors:")
+                appendLine(failureDetails)
+                appendLine("Re-evaluate ALL original constraints, non-negativity (x >= 0), candidate/Simplex points (never include an infeasible point in a Simplex path), and objective Z values. Populate `mathVerification` accurately.")
+            }
+            if (invalidProgrammingPairs.isNotEmpty()) {
+                val progDetails = invalidProgrammingPairs.joinToString("\n") { (q, v) ->
+                    "- ${q.number}: ${v.summaryMessage}"
+                }
+                appendLine("Programming verification found these errors in your previous response:")
+                appendLine(progDetails)
+                appendLine("Fix ALL missing classes, constructors, getters/setters, required methods, main() driver, data-table row mappings, language mismatches, or unreadable-cell warnings. Provide complete compilable code in a `code` block, separate explanation steps and expected output, and populate `programmingVerification`.")
+            }
+            if (invalidVisualPairs.isNotEmpty()) {
+                val visualDetails = invalidVisualPairs.joinToString("\n") { (q, v) ->
+                    "- ${q.number}: ${v.summaryMessage}"
+                }
+                appendLine("Visual extraction verification found these errors in your previous response:")
+                appendLine(visualDetails)
+                appendLine("Preserve EVERY extracted table row, column, empty cell, and [UNREADABLE] cell in structured `table` blocks in exact original order, and report any cropped/unreadable regions honestly without claiming complete extraction.")
+            }
+            append("Provide the corrected JSON. $languageDirective")
+        }
+
+        // Bounded single correction attempt carrying exact failure details.
+        for (attempt in 1..MAX_MATH_CORRECTION_ATTEMPTS) {
+            val correctionPrompt = content {
+                image(bitmap)
+                text(instructionText)
+            }
+            try {
+                onProgress(
+                    when (correctionMode) {
+                        SolverAttemptMode.PRIMARY_MATH_CORRECTION -> "Verifying & correcting math constraints…"
+                        SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION -> "Verifying & completing programming solution…"
+                        else -> "Verifying visual & table extraction…"
+                    }
+                )
+                val correctedStream = withTimeout(PRIMARY_TIMEOUT_MS) {
+                    runAttempt(correctionMode, correctionPrompt) { chars ->
+                        onProgress("Verifying solution… ($chars chars)")
+                    }
+                }
+                val stopAction = evaluateStopReason(
+                    finishReason = correctedStream.finishReason,
+                    stoppedByException = correctedStream.stoppedByException,
+                )
+                if (stopAction == null && correctedStream.text.isNotBlank()) {
+                    val correctedOutcome = parseAndValidateSolutionJson(
+                        rawJson = correctedStream.text,
+                        modelUsed = correctedStream.modelUsed,
+                        codeExecutionSandbox = codeExecutionSandbox,
+                        imageQuality = imageQuality,
+                    )
+                    return applyValidationAnnotations(correctedOutcome)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Verification correction attempt #$attempt failed", e)
+            }
+        }
+
+        return applyValidationAnnotations(initialOutcome)
     }
 
     private suspend fun executeAdaptiveWithModelFailover(
@@ -507,11 +908,13 @@ class GeminiPaperSolver internal constructor(
         action: StopAction,
         basicPrompt: Content,
         onProgress: (String) -> Unit,
+        imageQuality: com.example.camera.ImageQualityAssessment? = null,
     ): Result<PaperSolutionResult> = when (action) {
         is StopAction.RetryWithBasicSchema -> retryWithBasicSchema(
             basicPrompt = basicPrompt,
             reasonLabel = "Response hit token limit; retrying compact format…",
             onProgress = onProgress,
+            imageQuality = imageQuality,
         )
         is StopAction.Fail -> Result.failure(IllegalStateException(action.message))
     }
@@ -520,6 +923,7 @@ class GeminiPaperSolver internal constructor(
         basicPrompt: Content,
         reasonLabel: String,
         onProgress: (String) -> Unit,
+        imageQuality: com.example.camera.ImageQualityAssessment? = null,
     ): Result<PaperSolutionResult> {
         return try {
             onProgress(reasonLabel)
@@ -543,7 +947,13 @@ class GeminiPaperSolver internal constructor(
             if (outcome.text.isBlank()) {
                 return Result.failure(IllegalStateException("Gemini returned an empty response."))
             }
-            Result.success(parseSolutionJson(outcome.text, outcome.modelUsed))
+            val parsedBasic = parseAndValidateSolutionJson(
+                rawJson = outcome.text,
+                modelUsed = outcome.modelUsed,
+                codeExecutionSandbox = codeExecutionSandbox,
+                imageQuality = imageQuality,
+            )
+            Result.success(applyValidationAnnotations(parsedBasic))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Basic schema retry timed out", e)
             Result.failure(IllegalStateException("Solving timed out. Check your connection and tap Retry."))
@@ -667,12 +1077,19 @@ class GeminiPaperSolver internal constructor(
             }
         }
 
+        internal fun parseSolutionJson(rawJson: String, modelUsed: String): PaperSolutionResult =
+            parseAndValidateSolutionJson(rawJson, modelUsed).result
+
         /**
-         * Parses Gemini JSON output into [PaperSolutionResult] with per-question and per-block
-         * fault isolation. Outer JSON must be valid and non-truncated; invalid individual blocks
-         * never break sibling blocks, `finalAnswer`, or `steps`.
+         * Parses Gemini JSON output into [PaperSolutionResult] and runs [LinearProgrammingValidator]
+         * and [ProgrammingSolutionValidator] on each question when applicable, isolating per-block errors cleanly.
          */
-        internal fun parseSolutionJson(rawJson: String, modelUsed: String): PaperSolutionResult {
+        internal fun parseAndValidateSolutionJson(
+            rawJson: String,
+            modelUsed: String,
+            codeExecutionSandbox: CodeExecutionSandbox = NoOpCodeExecutionSandbox,
+            imageQuality: com.example.camera.ImageQualityAssessment? = null,
+        ): ParsedAndValidatedSolution {
             val trimmed = rawJson.trim()
             if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
                 throw IllegalArgumentException("Incomplete or truncated JSON response.")
@@ -697,51 +1114,229 @@ class GeminiPaperSolver internal constructor(
             val questionsArray = json.optJSONArray("questions")
                 ?: throw IllegalArgumentException("Missing `questions` array in Gemini JSON response.")
 
-            val questions = buildList {
-                val maxItems = minOf(questionsArray.length(), 30)
-                for (i in 0 until maxItems) {
-                    val obj = questionsArray.optJSONObject(i) ?: continue
-                    val stepsArray = obj.optJSONArray("steps")
-                    val steps = buildList {
-                        if (stepsArray != null) {
-                            for (j in 0 until minOf(stepsArray.length(), 25)) {
-                                val step = stepsArray.optString(j).trim()
-                                if (step.isNotEmpty() && step != "null") add(step)
-                            }
+            val questions = mutableListOf<SolvedQuestion>()
+            val validations = mutableListOf<MathValidationResult>()
+            val programmingValidations = mutableListOf<ProgrammingValidationResult>()
+            val visualValidations = mutableListOf<VisualUnderstandingResult>()
+            val maxItems = minOf(questionsArray.length(), 30)
+            for (i in 0 until maxItems) {
+                val obj = questionsArray.optJSONObject(i) ?: continue
+                val stepsArray = obj.optJSONArray("steps")
+                val steps = buildList {
+                    if (stepsArray != null) {
+                        for (j in 0 until minOf(stepsArray.length(), 25)) {
+                            val step = stepsArray.optString(j).trim()
+                            if (step.isNotEmpty() && step != "null") add(step)
                         }
                     }
-
-                    val questionTypeRaw = obj.optString("questionType", "").trim()
-                    val normalizedQuestionType = if (questionTypeRaw.isNotEmpty() && questionTypeRaw != "null") {
-                        QuestionDomain.fromRaw(questionTypeRaw).key
-                    } else {
-                        ""
-                    }
-
-                    val sanitizedBlocksJson = sanitizeQuestionBlocks(obj.opt("blocks"))
-
-                    add(
-                        SolvedQuestion(
-                            number = obj.optString("questionNumber", "Q${i + 1}").trim()
-                                .ifBlank { "Q${i + 1}" },
-                            questionText = obj.optString("questionText", "").trim(),
-                            finalAnswer = obj.optString("finalAnswer", "").trim(),
-                            steps = steps,
-                            confidenceNote = obj.optString("confidenceNote", "").trim(),
-                            questionType = normalizedQuestionType,
-                            blocksJson = sanitizedBlocksJson,
-                        )
-                    )
                 }
+
+                val questionTypeRaw = obj.optString("questionType", "").trim()
+                val normalizedQuestionType = if (questionTypeRaw.isNotEmpty() && questionTypeRaw != "null") {
+                    QuestionDomain.fromRaw(questionTypeRaw).key
+                } else {
+                    ""
+                }
+
+                val sanitizedBlocksJson = sanitizeQuestionBlocks(obj.opt("blocks"))
+
+                val solvedQuestion = SolvedQuestion(
+                    number = obj.optString("questionNumber", "Q${i + 1}").trim()
+                        .ifBlank { "Q${i + 1}" },
+                    questionText = obj.optString("questionText", "").trim(),
+                    finalAnswer = obj.optString("finalAnswer", "").trim(),
+                    steps = steps,
+                    confidenceNote = obj.optString("confidenceNote", "").trim(),
+                    questionType = normalizedQuestionType,
+                    blocksJson = sanitizedBlocksJson,
+                )
+                val mathVerificationObj = obj.optJSONObject("mathVerification")
+                val validationResult = LinearProgrammingValidator.validateQuestion(
+                    question = solvedQuestion,
+                    mathVerificationJson = mathVerificationObj,
+                )
+                val programmingVerificationObj = obj.optJSONObject("programmingVerification")
+                val programmingResult = ProgrammingSolutionValidator.validateQuestion(
+                    question = solvedQuestion,
+                    programmingVerificationJson = programmingVerificationObj,
+                    codeExecutionSandbox = codeExecutionSandbox,
+                )
+                val visualExtractionObj = obj.optJSONObject("visualExtraction")
+                val visualResult = VisualUnderstandingValidator.validateQuestion(
+                    question = solvedQuestion,
+                    visualExtractionJson = visualExtractionObj,
+                    imageQuality = imageQuality,
+                )
+                questions.add(solvedQuestion)
+                validations.add(validationResult)
+                programmingValidations.add(programmingResult)
+                visualValidations.add(visualResult)
             }
 
-            return PaperSolutionResult(
-                title = title,
-                subject = subject,
-                detectedLanguage = detectedLanguage,
-                questions = questions,
-                modelUsed = modelUsed
+            return ParsedAndValidatedSolution(
+                result = PaperSolutionResult(
+                    title = title,
+                    subject = subject,
+                    detectedLanguage = detectedLanguage,
+                    questions = questions,
+                    modelUsed = modelUsed,
+                ),
+                validations = validations,
+                programmingValidations = programmingValidations,
+                visualValidations = visualValidations,
             )
+        }
+
+        internal fun applyValidationAnnotations(outcome: ParsedAndValidatedSolution): PaperSolutionResult {
+            val annotatedQuestions = outcome.result.questions.mapIndexed { index, q ->
+                val validation = outcome.validations.getOrNull(index)
+                var current = when (validation?.status) {
+                    MathValidationStatus.INVALID -> {
+                        val failedAnswer = if (q.finalAnswer.isBlank()) {
+                            "Unverified — Math Verification Failed"
+                        } else {
+                            "Unverified — Math Verification Failed (unverified claim: ${q.finalAnswer})"
+                        }
+                        val warningMsg = "Math verification failed: ${validation.summaryMessage}"
+                        val updatedNote = listOf(warningMsg, q.confidenceNote)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" | ")
+                        val updatedBlocksJson = prependWarningCalloutToBlocks(
+                            blocksJson = q.blocksJson,
+                            title = "Math Verification Failed",
+                            message = validation.summaryMessage,
+                        )
+                        q.copy(
+                            finalAnswer = failedAnswer,
+                            confidenceNote = updatedNote,
+                            blocksJson = updatedBlocksJson,
+                        )
+                    }
+                    MathValidationStatus.UNVERIFIED_INSUFFICIENT_DATA -> {
+                        val markedAnswer = when {
+                            q.finalAnswer.isBlank() -> "Unverified (insufficient data to confirm)"
+                            q.finalAnswer.startsWith("[Unverified]", ignoreCase = true) -> q.finalAnswer
+                            else -> "[Unverified] ${q.finalAnswer}"
+                        }
+                        val updatedNote = listOf(validation.summaryMessage, q.confidenceNote)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" | ")
+                        val updatedBlocksJson = prependWarningCalloutToBlocks(
+                            blocksJson = q.blocksJson,
+                            title = "Unverified Math Solution",
+                            message = validation.summaryMessage,
+                        )
+                        q.copy(
+                            finalAnswer = markedAnswer,
+                            confidenceNote = updatedNote,
+                            blocksJson = updatedBlocksJson,
+                        )
+                    }
+                    else -> q
+                }
+
+                val progValidation = outcome.programmingValidations.getOrNull(index)
+                current = when (progValidation?.status) {
+                    ProgrammingValidationStatus.INVALID -> {
+                        val flaggedAnswer = when {
+                            current.finalAnswer.isBlank() -> "Incomplete / Unverified Code Solution"
+                            current.finalAnswer.startsWith("[Incomplete Code]", ignoreCase = true) -> current.finalAnswer
+                            else -> "[Incomplete Code] ${current.finalAnswer}"
+                        }
+                        val warningMsg = "Code verification warning: ${progValidation.summaryMessage}"
+                        val updatedNote = listOf(warningMsg, current.confidenceNote)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" | ")
+                        val updatedBlocksJson = prependWarningCalloutToBlocks(
+                            blocksJson = current.blocksJson,
+                            title = "Code Verification Warning",
+                            message = progValidation.summaryMessage,
+                        )
+                        current.copy(
+                            finalAnswer = flaggedAnswer,
+                            confidenceNote = updatedNote,
+                            blocksJson = updatedBlocksJson,
+                        )
+                    }
+                    ProgrammingValidationStatus.VERIFIED_STRUCTURE -> {
+                        val needsExecutionNote = progValidation.codeBlocksFound > 0 &&
+                            progValidation.executionResult.status == ExecutionCheckStatus.NOT_RUN_NO_SANDBOX &&
+                            current.confidenceNote.isBlank()
+                        if (needsExecutionNote) {
+                            current.copy(
+                                confidenceNote = "Code structure verified; not compiled or executed on device."
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                    else -> current
+                }
+
+                val visualValidation = outcome.visualValidations.getOrNull(index)
+                current = when (visualValidation?.status) {
+                    VisualValidationStatus.REQUIRES_CORRECTION -> {
+                        val flaggedAnswer = when {
+                            current.finalAnswer.isBlank() -> "Visual Verification Warning — Review Extracted Content"
+                            current.finalAnswer.startsWith("[Visual Warning]", ignoreCase = true) ||
+                                current.finalAnswer.startsWith("[Incomplete", ignoreCase = true) ||
+                                current.finalAnswer.startsWith("Unverified", ignoreCase = true) -> current.finalAnswer
+                            else -> "[Visual Warning] ${current.finalAnswer}"
+                        }
+                        val updatedNote = listOf("Visual extraction warning: ${visualValidation.summaryMessage}", current.confidenceNote)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" | ")
+                        val updatedBlocksJson = prependWarningCalloutToBlocks(
+                            blocksJson = current.blocksJson,
+                            title = "Visual Extraction Warning",
+                            message = visualValidation.summaryMessage,
+                        )
+                        current.copy(
+                            finalAnswer = flaggedAnswer,
+                            confidenceNote = updatedNote,
+                            blocksJson = updatedBlocksJson,
+                        )
+                    }
+                    VisualValidationStatus.VERIFIED_WITH_UNCERTAINTY -> {
+                        val uncertaintyNote = visualValidation.uncertaintyWarnings.joinToString(" ")
+                        val updatedNote = if (current.confidenceNote.isBlank()) {
+                            uncertaintyNote
+                        } else {
+                            current.confidenceNote
+                        }
+                        current.copy(confidenceNote = updatedNote)
+                    }
+                    else -> current
+                }
+                current
+            }
+            return outcome.result.copy(questions = annotatedQuestions)
+        }
+
+        private fun prependWarningCalloutToBlocks(
+            blocksJson: String,
+            title: String,
+            message: String,
+        ): String {
+            if (blocksJson.isBlank() || message.isBlank()) return blocksJson
+            return try {
+                val arr = JSONArray(blocksJson)
+                val updated = JSONArray()
+                updated.put(
+                    JSONObject().apply {
+                        put("type", "callout")
+                        put("variant", "warning")
+                        put("title", title)
+                        put("text", message)
+                    }
+                )
+                for (i in 0 until arr.length()) {
+                    updated.put(arr.get(i))
+                }
+                updated.toString()
+            } catch (_: Exception) {
+                blocksJson
+            }
         }
 
         /**

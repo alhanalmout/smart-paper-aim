@@ -2,7 +2,6 @@ package com.example.viewmodel
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -430,7 +429,7 @@ class SmartPaperViewModel(
         }
         viewModelScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
-                BitmapFactory.decodeFile(localPath)
+                PaperImageProcessor.decodeFileToScaledBitmap(localPath)
             }
             if (bitmap == null) {
                 emitMessage("Could not reload saved paper image.")

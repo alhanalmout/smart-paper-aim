@@ -350,7 +350,7 @@ object AdaptiveSolutionParser {
 
     private fun parseTableBlock(obj: JSONObject, warnings: MutableList<String>): SolutionBlock? {
         val title = obj.optString("title").trim()
-        val headers = readStringList(obj, "headers").take(MAX_TABLE_COLUMNS)
+        val headers = readPreservedCellList(obj, "headers").take(MAX_TABLE_COLUMNS)
         val rawRows = obj.optJSONArray("rows")
         val rows = buildList {
             if (rawRows != null) {
@@ -358,11 +358,15 @@ object AdaptiveSolutionParser {
                 for (i in 0 until rowLimit) {
                     val rowElem = rawRows.opt(i) ?: continue
                     val cells = when (rowElem) {
-                        is JSONObject -> readStringList(rowElem, "cells")
-                        is JSONArray -> (0 until rowElem.length()).map { idx -> rowElem.optString(idx).trim() }
+                        is JSONObject -> readPreservedCellList(rowElem, "cells")
+                        is JSONArray -> (0 until rowElem.length()).map { idx ->
+                            if (rowElem.isNull(idx)) "" else rowElem.optString(idx).trim()
+                        }
                         else -> emptyList()
                     }.take(MAX_TABLE_COLUMNS)
-                    if (cells.any { it.isNotBlank() }) add(cells)
+                    if (cells.isNotEmpty() && (cells.any { it.isNotBlank() } || headers.isNotEmpty())) {
+                        add(cells)
+                    }
                 }
             }
         }
@@ -1089,6 +1093,20 @@ object AdaptiveSolutionParser {
             for (i in 0 until arr.length()) {
                 val item = arr.optString(i).trim()
                 if (item.isNotEmpty() && item != "null") add(item)
+            }
+        }
+    }
+
+    private fun readPreservedCellList(obj: JSONObject, key: String): List<String> {
+        val arr = obj.optJSONArray(key) ?: return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                if (arr.isNull(i)) {
+                    add("")
+                } else {
+                    val item = arr.optString(i).trim()
+                    add(if (item == "null") "" else item)
+                }
             }
         }
     }
