@@ -84,6 +84,8 @@ data class SolvedQuestion(
     val finalAnswer: String = "",
     val steps: List<String> = emptyList(),
     val confidenceNote: String = "",
+    val questionType: String = "",
+    val blocksJson: String = "",
 )
 
 @Keep

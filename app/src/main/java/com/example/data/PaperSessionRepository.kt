@@ -319,32 +319,79 @@ class PaperSessionRepository(
     ): Result<Unit> {
         var path = "sessions/$sessionId/papers/$paperId"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             val docRef = db.collection("sessions").document(sessionId)
                 .collection("papers").document(paperId)
             path = docRef.path
 
-            val questionMaps = questions.take(30).map { q ->
-                mapOf(
-                    "number" to q.number.take(32),
-                    "questionText" to q.questionText.take(2000),
-                    "finalAnswer" to q.finalAnswer.take(1500),
-                    "steps" to q.steps.take(25).map { it.take(1200) },
-                    "confidenceNote" to q.confidenceNote.take(400),
+            val safeTitle = title.trim().take(120).ifBlank { "Solved Paper" }
+            val safeSubject = subject.trim().take(60)
+            val metadata = DocumentMetadataSnapshot.conservativeForUpdate(
+                sessionId = sessionId,
+                title = safeTitle,
+                subject = safeSubject,
+                language = language.name,
+                authorUid = uid,
+            )
+            val boundedQuestions = questions.take(30)
+            val prepared = FirestoreDocumentBudget.prepareSolvedPayload(
+                metadata = metadata,
+                questions = boundedQuestions,
+            )
+            if (prepared.exceedsHardLimit) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Solution is too large for a single Firestore document without truncating content."
+                    )
                 )
             }
 
-            docRef.update(
-                mapOf(
+            fun buildUpdateMap(items: List<SolvedQuestion>): Map<String, Any> {
+                val questionMaps = items.map { q ->
+                    buildMap<String, Any> {
+                        put("number", q.number)
+                        put("questionText", q.questionText)
+                        put("finalAnswer", q.finalAnswer)
+                        put("steps", q.steps)
+                        put("confidenceNote", q.confidenceNote)
+                        if (q.questionType.isNotBlank()) {
+                            put("questionType", q.questionType)
+                        }
+                        if (q.blocksJson.isNotBlank()) {
+                            put("blocksJson", q.blocksJson)
+                        }
+                    }
+                }
+                return mapOf(
                     "status" to PaperStatus.SOLVED.name,
-                    "title" to title.trim().take(120).ifBlank { "Solved Paper" },
-                    "subject" to subject.trim().take(60),
+                    "title" to safeTitle,
+                    "subject" to safeSubject,
                     "language" to language.name,
                     "questions" to questionMaps,
                     "errorMessage" to FieldValue.delete(),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
-            ).await()
+            }
+
+            try {
+                docRef.update(buildUpdateMap(prepared.questions)).await()
+            } catch (writeErr: Exception) {
+                if (writeErr is CancellationException) throw writeErr
+                if (!FirestoreDocumentBudget.isDocumentSizeExceededError(writeErr)) {
+                    throw writeErr
+                }
+                val fallback = FirestoreDocumentBudget.dropAllBlocksJsonLosslessly(
+                    metadata = metadata,
+                    questions = prepared.questions,
+                )
+                if (fallback.exceedsHardLimit) {
+                    throw IllegalStateException(
+                        "Solution exceeds Firestore 1 MiB limit even after removing structured blocks.",
+                        writeErr
+                    )
+                }
+                docRef.update(buildUpdateMap(fallback.questions)).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
