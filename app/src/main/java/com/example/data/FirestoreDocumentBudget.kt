@@ -18,6 +18,7 @@ data class DocumentMetadataSnapshot(
     val title: String = "",
     val localImagePath: String = "",
     val errorMessage: String = "",
+    val pipelineTraceSummary: String = "",
 ) {
     companion object {
         /**
@@ -97,6 +98,9 @@ object FirestoreDocumentBudget {
         }
         if (metadata.errorMessage.isNotEmpty()) {
             total += stringFieldBytes("errorMessage", metadata.errorMessage)
+        }
+        if (metadata.pipelineTraceSummary.isNotEmpty()) {
+            total += stringFieldBytes("pipelineTraceSummary", metadata.pipelineTraceSummary)
         }
         // memberUids array
         total += utf8Bytes("memberUids") + FIELD_OVERHEAD_BYTES
@@ -243,6 +247,30 @@ object FirestoreDocumentBudget {
         }
         if (q.blocksJson.isNotEmpty()) {
             size += stringFieldBytes("blocksJson", q.blocksJson)
+        }
+        if (q.academicDomain.isNotEmpty()) {
+            size += stringFieldBytes("academicDomain", q.academicDomain)
+        }
+        if (q.taskIntent.isNotEmpty()) {
+            size += stringFieldBytes("taskIntent", q.taskIntent)
+        }
+        if (q.verificationStatus.isNotEmpty()) {
+            size += stringFieldBytes("verificationStatus", q.verificationStatus)
+        }
+        if (q.verificationSummaryJson.isNotEmpty()) {
+            size += stringFieldBytes("verificationSummaryJson", q.verificationSummaryJson)
+        }
+        if (q.correctionSummaryJson.isNotEmpty()) {
+            size += stringFieldBytes("correctionSummaryJson", q.correctionSummaryJson)
+        }
+        if (q.visualUncertaintyLevel.isNotEmpty()) {
+            size += stringFieldBytes("visualUncertaintyLevel", q.visualUncertaintyLevel)
+        }
+        if (q.hasUnverifiedScope) {
+            size += utf8Bytes("hasUnverifiedScope") + FIELD_OVERHEAD_BYTES + 1
+        }
+        if (q.presentationProfileId.isNotEmpty()) {
+            size += stringFieldBytes("presentationProfileId", q.presentationProfileId)
         }
         size += utf8Bytes("steps") + FIELD_OVERHEAD_BYTES
         q.steps.forEach { step ->

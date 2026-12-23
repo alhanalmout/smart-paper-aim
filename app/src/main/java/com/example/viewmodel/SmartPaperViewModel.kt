@@ -14,10 +14,11 @@ import com.example.data.DetectionSettings
 import com.example.data.DetectionSnapshot
 import com.example.data.LocalAppPreferences
 import com.example.data.PaperCapture
-import com.example.data.PaperSessionRepository
 import com.example.data.PaperStatus
 import com.example.data.PreferencesRepository
 import com.example.data.PreferredLanguage
+import com.example.data.SmartPaperRepository
+import com.example.data.SolvedQuestion
 import com.example.data.StudySession
 import com.example.data.UiState
 import com.example.data.UserSettings
@@ -28,10 +29,20 @@ import com.example.diagnostics.FirestoreDiagState
 import com.example.diagnostics.GeminiDiagState
 import com.example.diagnostics.SampleAiParsedResult
 import com.example.diagnostics.SampleCameraCheckResult
+import com.example.pipeline.PaperSolverGateway
+import com.example.pipeline.PipelineMetadataSerializer
+import com.example.pipeline.PipelineStage
+import com.example.pipeline.PipelineStageRecord
+import com.example.pipeline.PipelineStageStatus
+import com.example.pipeline.PipelineTrace
+import com.example.pipeline.SmartPaperPipelineCoordinator
+import com.example.presentation.PresentationContext
+import com.example.ui.solution.ParsedSolution
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -48,10 +59,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 private const val TAG = "SmartPaperVM"
 private const val STOP_TIMEOUT_MS = 5000L
+private const val MAX_CACHED_CONTEXT_PAPERS = 20
 
 enum class AppTab(val label: String) {
     MONITOR("Monitor"),
@@ -62,12 +75,28 @@ enum class AppTab(val label: String) {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SmartPaperViewModel(
-    private val repository: PaperSessionRepository,
+    private val repository: SmartPaperRepository,
     private val preferences: PreferencesRepository,
-    private val solver: GeminiPaperSolver,
+    private val solver: PaperSolverGateway,
     private val appContext: Context,
     val currentUserId: String,
+    private val pipelineCoordinator: SmartPaperPipelineCoordinator = SmartPaperPipelineCoordinator(solver = solver),
 ) : ViewModel() {
+
+    constructor(
+        repository: SmartPaperRepository,
+        preferences: PreferencesRepository,
+        solver: GeminiPaperSolver,
+        appContext: Context,
+        currentUserId: String,
+    ) : this(
+        repository = repository,
+        preferences = preferences,
+        solver = solver as PaperSolverGateway,
+        appContext = appContext,
+        currentUserId = currentUserId,
+        pipelineCoordinator = SmartPaperPipelineCoordinator(solver = solver),
+    )
 
     private val _selectedTab = MutableStateFlow(AppTab.MONITOR)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -111,7 +140,16 @@ class SmartPaperViewModel(
     private val _geminiDiagState = MutableStateFlow(GeminiDiagState())
     val geminiDiagState: StateFlow<GeminiDiagState> = _geminiDiagState.asStateFlow()
 
+    private val _lastPipelineTrace = MutableStateFlow<PipelineTrace?>(null)
+    val lastPipelineTrace: StateFlow<PipelineTrace?> = _lastPipelineTrace.asStateFlow()
+
+    private val _localSolvedFallbacks = MutableStateFlow<Map<String, PaperCapture>>(emptyMap())
+    val localSolvedFallbacks: StateFlow<Map<String, PaperCapture>> = _localSolvedFallbacks.asStateFlow()
+
+    private val presentationContextsByPaperId = LinkedHashMap<String, Map<Int, PresentationContext>>()
     private val inFlightHashes = MutableStateFlow<Set<String>>(emptySet())
+    private val inFlightPaperIds = MutableStateFlow<Set<String>>(emptySet())
+    private val activeSolveJobs = mutableMapOf<String, Job>()
     private var autoSessionCreated = false
 
     val localPreferences: StateFlow<LocalAppPreferences> = preferences.preferencesFlow
@@ -343,7 +381,12 @@ class SmartPaperViewModel(
                 val hashHex = (snapshotHashHex ?: metrics?.dHashHex ?: "0000000000000000").uppercase()
                 val sharpness = snapshotSharpness ?: metrics?.sharpnessScore ?: 0.0
 
-                // Auto-scans enforce duplicate hash guard; manual & imported captures let the user force re-solve.
+                // Auto-scans enforce duplicate hash guard; concurrent identical in-flight captures are also skipped.
+                val normalizedHash = hashHex.uppercase()
+                if (normalizedHash in inFlightHashes.value) {
+                    emitMessage("Already solving this paper — please wait.")
+                    return@launch
+                }
                 if (source == CaptureSource.CAMERA_AUTO) {
                     val threshold = localPreferences.value.detectionSettings.duplicateHammingThreshold
                     val minDist = PaperImageProcessor.minHammingDistanceToKnown(hashHex, knownHashes.value)
@@ -362,43 +405,49 @@ class SmartPaperViewModel(
                 val deviceLabel = localPreferences.value.deviceLabel
                 val preferredLang = localPreferences.value.preferredLanguage
 
-                inFlightHashes.value = inFlightHashes.value + hashHex
+                inFlightHashes.value = inFlightHashes.value + normalizedHash
+                var handoffToSolve = false
+                try {
+                    val createResult = repository.createPaperCapture(
+                        sessionId = sessionId,
+                        memberUids = memberUids,
+                        deviceLabel = deviceLabel,
+                        imageHashHex = normalizedHash,
+                        source = source,
+                        language = preferredLang,
+                        title = if (source == CaptureSource.PHOTO_PICKER) "Imported worksheet…" else "Captured paper…",
+                        sharpnessScore = sharpness,
+                        localImagePath = savedPath,
+                    )
 
-                val createResult = repository.createPaperCapture(
-                    sessionId = sessionId,
-                    memberUids = memberUids,
-                    deviceLabel = deviceLabel,
-                    imageHashHex = hashHex,
-                    source = source,
-                    language = preferredLang,
-                    title = if (source == CaptureSource.PHOTO_PICKER) "Imported worksheet…" else "Captured paper…",
-                    sharpnessScore = sharpness,
-                    localImagePath = savedPath,
-                )
-
-                val paperId = createResult.getOrNull()
-                if (paperId == null) {
-                    inFlightHashes.value = inFlightHashes.value - hashHex
-                    emitMessage(createResult.exceptionOrNull()?.localizedMessage ?: "Failed to save capture.")
-                    return@launch
-                }
-
-                _selectedPaperId.value = paperId
-                emitMessage(
-                    when (source) {
-                        CaptureSource.CAMERA_AUTO -> "New paper captured — solving with AI…"
-                        CaptureSource.CAMERA_MANUAL -> "Captured — solving with AI…"
-                        CaptureSource.PHOTO_PICKER -> "Photo imported — solving with AI…"
+                    val paperId = createResult.getOrNull()
+                    if (paperId == null) {
+                        emitMessage(createResult.exceptionOrNull()?.localizedMessage ?: "Failed to save capture.")
+                        return@launch
                     }
-                )
 
-                solveAndPersistPaper(
-                    sessionId = sessionId,
-                    paperId = paperId,
-                    bitmap = bitmap,
-                    hashHex = hashHex,
-                    preferredLang = preferredLang,
-                )
+                    _selectedPaperId.value = paperId
+                    emitMessage(
+                        when (source) {
+                            CaptureSource.CAMERA_AUTO -> "New paper captured — solving with AI…"
+                            CaptureSource.CAMERA_MANUAL -> "Captured — solving with AI…"
+                            CaptureSource.PHOTO_PICKER -> "Photo imported — solving with AI…"
+                        }
+                    )
+
+                    handoffToSolve = true
+                    solveAndPersistPaper(
+                        sessionId = sessionId,
+                        paperId = paperId,
+                        bitmap = bitmap,
+                        hashHex = normalizedHash,
+                        preferredLang = preferredLang,
+                    )
+                } finally {
+                    if (!handoffToSolve) {
+                        inFlightHashes.value = inFlightHashes.value - normalizedHash
+                    }
+                }
             } finally {
                 _isCapturingPhoto.value = false
                 onComplete()
@@ -422,12 +471,20 @@ class SmartPaperViewModel(
     }
 
     fun retryPaper(paper: PaperCapture) {
+        if (paper.id in inFlightPaperIds.value) {
+            emitMessage("Already solving this paper — please wait.")
+            return
+        }
         val localPath = paper.localImagePath
         if (localPath.isNullOrBlank() || !File(localPath).exists()) {
             emitMessage("Original image is only stored on ${paper.deviceLabel}.")
             return
         }
         viewModelScope.launch {
+            if (paper.id in inFlightPaperIds.value) {
+                emitMessage("Already solving this paper — please wait.")
+                return@launch
+            }
             val bitmap = withContext(Dispatchers.IO) {
                 PaperImageProcessor.decodeFileToScaledBitmap(localPath)
             }
@@ -446,22 +503,86 @@ class SmartPaperViewModel(
         }
     }
 
-    private suspend fun solveAndPersistPaper(
+    /**
+     * Cancels an active in-flight solve cleanly without writing a partial/corrupt SOLVED document.
+     */
+    fun cancelActiveSolve(paperId: String) {
+        activeSolveJobs.remove(paperId)?.cancel(CancellationException("Cancelled by user."))
+    }
+
+    /**
+     * Returns the rich live [PresentationContext] for a freshly solved paper, or reconstructs
+     * a lightweight read-only context from persisted optional fields for reloaded/legacy papers
+     * without making any Gemini calls.
+     */
+    fun getPresentationContext(
+        paperId: String,
+        questionIndex: Int,
+        question: SolvedQuestion,
+        parsedSolution: ParsedSolution,
+    ): PresentationContext {
+        val cached = synchronized(presentationContextsByPaperId) {
+            presentationContextsByPaperId[paperId]?.get(questionIndex)
+        }
+        if (cached != null &&
+            cached.question.finalAnswer == question.finalAnswer &&
+            cached.question.blocksJson == question.blocksJson &&
+            cached.question.steps == question.steps
+        ) {
+            return cached.copy(parsedSolution = parsedSolution)
+        }
+        return PipelineMetadataSerializer.buildPersistedPresentationContext(
+            question = question,
+            parsedSolution = parsedSolution,
+            questionIndex = questionIndex,
+        )
+    }
+
+    internal suspend fun solveAndPersistPaper(
         sessionId: String,
         paperId: String,
         bitmap: Bitmap,
         hashHex: String,
         preferredLang: PreferredLanguage,
     ) {
+        val normalizedHash = hashHex.uppercase()
+        if (paperId in inFlightPaperIds.value) {
+            emitMessage("Already solving this paper — please wait.")
+            return
+        }
+        inFlightPaperIds.value = inFlightPaperIds.value + paperId
+        inFlightHashes.value = inFlightHashes.value + normalizedHash
+        val currentJob = coroutineContext[Job]
+        if (currentJob != null) {
+            synchronized(activeSolveJobs) {
+                activeSolveJobs[paperId] = currentJob
+            }
+        }
         _activeSolvingCount.value += 1
         _solvingProgress.value = "Sending image to Gemini…"
         try {
-            val solveResult = solver.solvePaperImage(
+            val pipelineResult = pipelineCoordinator.execute(
                 bitmap = bitmap,
                 preferredLanguage = preferredLang,
-                onProgress = { msg -> _solvingProgress.value = msg }
+                onProgress = { msg -> _solvingProgress.value = msg },
             )
-            solveResult.onSuccess { solution ->
+            pipelineResult.onSuccess { result ->
+                val solution = result.paperSolution
+                val traceSummary = result.trace.toSafeSummaryJson()
+
+                // Cache rich Phase 4-8 contexts in memory (bounded LRU) for immediate ResultsScreen handoff
+                synchronized(presentationContextsByPaperId) {
+                    presentationContextsByPaperId.remove(paperId)
+                    presentationContextsByPaperId[paperId] = result.questionResults.associate { qr ->
+                        qr.questionIndex to qr.presentationContext
+                    }
+                    while (presentationContextsByPaperId.size > MAX_CACHED_CONTEXT_PAPERS) {
+                        val oldestKey = presentationContextsByPaperId.keys.firstOrNull() ?: break
+                        presentationContextsByPaperId.remove(oldestKey)
+                    }
+                }
+
+                val persistStart = System.nanoTime()
                 val updateRes = repository.updatePaperSolved(
                     sessionId = sessionId,
                     paperId = paperId,
@@ -469,23 +590,64 @@ class SmartPaperViewModel(
                     subject = solution.subject,
                     language = solution.detectedLanguage,
                     questions = solution.questions,
+                    pipelineTraceSummary = traceSummary,
                 )
+                val persistMs = ((System.nanoTime() - persistStart) / 1_000_000L).coerceAtLeast(0L)
+                val finalTrace = result.trace.copy(
+                    stages = result.trace.stages + PipelineStageRecord(
+                        stage = PipelineStage.HISTORY_PERSISTENCE,
+                        status = if (updateRes.isSuccess) PipelineStageStatus.EXECUTED else PipelineStageStatus.FAILED,
+                        durationMs = persistMs,
+                        reason = if (updateRes.isSuccess) "persisted" else (updateRes.exceptionOrNull()?.javaClass?.simpleName ?: "persist_failed"),
+                    ),
+                    failedStage = if (updateRes.isSuccess) result.trace.failedStage else PipelineStage.HISTORY_PERSISTENCE,
+                    failureReasonSafe = if (updateRes.isSuccess) result.trace.failureReasonSafe else "persistence_error",
+                )
+                _lastPipelineTrace.value = finalTrace
+
                 if (updateRes.isSuccess) {
+                    _localSolvedFallbacks.value = _localSolvedFallbacks.value - paperId
                     emitMessage("Solved: ${solution.title}")
                 } else {
+                    // Preserve the solved result locally so user effort is never silently lost on sync failure
+                    _localSolvedFallbacks.value = _localSolvedFallbacks.value + (
+                        paperId to PaperCapture(
+                            id = paperId,
+                            sessionId = sessionId,
+                            authorUid = currentUserId,
+                            deviceLabel = localPreferences.value.deviceLabel,
+                            imageHash = normalizedHash,
+                            status = PaperStatus.SOLVED.name,
+                            subject = solution.subject,
+                            language = solution.detectedLanguage.name,
+                            title = solution.title,
+                            questions = solution.questions,
+                            pipelineTraceSummary = traceSummary,
+                        )
+                    )
                     emitMessage("Solved locally, but sync failed.")
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 val msg = err.localizedMessage ?: "AI solving failed."
                 repository.updatePaperFailed(sessionId, paperId, msg)
                 emitMessage(msg)
             }
+        } catch (e: CancellationException) {
+            // Do not write a partial SOLVED status when cancelled mid-flight
+            throw e
         } finally {
+            synchronized(activeSolveJobs) {
+                if (activeSolveJobs[paperId] === currentJob) {
+                    activeSolveJobs.remove(paperId)
+                }
+            }
             _activeSolvingCount.value = (_activeSolvingCount.value - 1).coerceAtLeast(0)
             if (_activeSolvingCount.value == 0) {
                 _solvingProgress.value = null
             }
-            inFlightHashes.value = inFlightHashes.value - hashHex
+            inFlightPaperIds.value = inFlightPaperIds.value - paperId
+            inFlightHashes.value = inFlightHashes.value - normalizedHash
         }
     }
 

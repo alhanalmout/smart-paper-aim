@@ -215,7 +215,7 @@ class ChemistryBiologyIntelligenceEngine : DomainIntelligenceEngine {
     }
 
     private fun detectChemistryTopics(lower: String): List<String> = buildList {
-        if (Regex("\\b(?:stoichiometr\\w*|limiting\\s+reagent|balanced\\s+equation|chemical\\s+equation|mole\\s+ratio|yield)\\b").containsMatchIn(lower)) add("stoichiometry")
+        if (Regex("\\b(?:stoichiometr\\w*|molar\\s+mass|molecular\\s+weight|formula\\s+mass|g/mol|limiting\\s+reagent|balanced\\s+equation|chemical\\s+equation|mole\\s+ratio|yield)\\b").containsMatchIn(lower)) add("stoichiometry")
         if (Regex("\\b(?:molarity|molality|concentration|dilution|m1v1|moles?)\\b").containsMatchIn(lower)) add("molarity")
         if (Regex("\\b(?:atomic|molecule|molecular|electron\\s+configuration|periodic|bonding|isotope)\\b").containsMatchIn(lower)) add("atomic_molecular")
         if (Regex("\\b(?:acid|base|ph|poh|titration|buffer|ka|kb)\\b").containsMatchIn(lower)) add("acids_bases")

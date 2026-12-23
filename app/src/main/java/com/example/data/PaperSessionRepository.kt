@@ -22,10 +22,53 @@ import kotlinx.coroutines.tasks.await
 private val SESSION_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{4,32}$")
 private val JOIN_PIN_REGEX = Regex("^[a-zA-Z0-9]{4,8}$")
 
+interface SmartPaperRepository {
+    fun observeUserSettings(userId: String): Flow<UserSettings?>
+    suspend fun saveUserSettings(
+        deviceLabel: String,
+        activeSessionId: String,
+        preferredLanguage: PreferredLanguage,
+    ): Result<Unit>
+    fun observeMemberSessions(userId: String): Flow<List<StudySession>>
+    fun observeSessionPapers(sessionId: String, userId: String): Flow<List<PaperCapture>>
+    suspend fun createSession(sessionId: String, name: String, joinPin: String): Result<String>
+    suspend fun joinSessionWithPin(sessionId: String, joinPin: String): Result<String>
+    suspend fun leaveSession(sessionId: String): Result<Unit>
+    suspend fun createPaperCapture(
+        sessionId: String,
+        memberUids: List<String>,
+        deviceLabel: String,
+        imageHashHex: String,
+        source: CaptureSource,
+        language: PreferredLanguage,
+        title: String,
+        sharpnessScore: Double,
+        localImagePath: String?,
+    ): Result<String>
+    suspend fun updatePaperSolved(
+        sessionId: String,
+        paperId: String,
+        title: String,
+        subject: String,
+        language: PreferredLanguage,
+        questions: List<SolvedQuestion>,
+        pipelineTraceSummary: String = "",
+    ): Result<Unit>
+    suspend fun updatePaperFailed(
+        sessionId: String,
+        paperId: String,
+        errorMessage: String,
+    ): Result<Unit>
+    suspend fun markPaperSolving(sessionId: String, paperId: String): Result<Unit>
+    suspend fun syncPaperMembers(sessionId: String, memberUids: List<String>, paperId: String): Result<Unit>
+    suspend fun deletePaper(sessionId: String, paperId: String): Result<Unit>
+    suspend fun pingSessionServer(sessionId: String): Result<Pair<Long, Boolean>>
+}
+
 class PaperSessionRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
-) {
+) : SmartPaperRepository {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -36,7 +79,7 @@ class PaperSessionRepository(
         auth.currentUser?.uid
             ?: throw IllegalStateException("Please sign in with Google to sync sessions.")
 
-    fun observeUserSettings(userId: String): Flow<UserSettings?> = flow {
+    override fun observeUserSettings(userId: String): Flow<UserSettings?> = flow {
         val path = "users/$userId"
         emitAll(
             db.collection("users").document(userId)
@@ -53,7 +96,7 @@ class PaperSessionRepository(
         )
     }
 
-    suspend fun saveUserSettings(
+    override suspend fun saveUserSettings(
         deviceLabel: String,
         activeSessionId: String,
         preferredLanguage: PreferredLanguage,
@@ -99,7 +142,7 @@ class PaperSessionRepository(
         }
     }
 
-    fun observeMemberSessions(userId: String): Flow<List<StudySession>> = flow {
+    override fun observeMemberSessions(userId: String): Flow<List<StudySession>> = flow {
         val path = "sessions"
         emitAll(
             db.collection("sessions")
@@ -115,7 +158,7 @@ class PaperSessionRepository(
         )
     }
 
-    fun observeSessionPapers(sessionId: String, userId: String): Flow<List<PaperCapture>> = flow {
+    override fun observeSessionPapers(sessionId: String, userId: String): Flow<List<PaperCapture>> = flow {
         if (!SESSION_ID_REGEX.matches(sessionId)) {
             emit(emptyList())
             return@flow
@@ -136,7 +179,7 @@ class PaperSessionRepository(
         )
     }
 
-    suspend fun createSession(
+    override suspend fun createSession(
         sessionId: String,
         name: String,
         joinPin: String,
@@ -179,7 +222,7 @@ class PaperSessionRepository(
      * If the signed-in account is already a member (e.g., same Google account on a second device),
      * it succeeds immediately without modifying memberUids.
      */
-    suspend fun joinSessionWithPin(sessionId: String, joinPin: String): Result<String> {
+    override suspend fun joinSessionWithPin(sessionId: String, joinPin: String): Result<String> {
         val cleanId = sessionId.trim().uppercase()
         var path = "sessions/$cleanId"
         return try {
@@ -224,7 +267,7 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun leaveSession(sessionId: String): Result<Unit> {
+    override suspend fun leaveSession(sessionId: String): Result<Unit> {
         var path = "sessions/$sessionId"
         return try {
             val uid = requireUserId()
@@ -245,7 +288,7 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun createPaperCapture(
+    override suspend fun createPaperCapture(
         sessionId: String,
         memberUids: List<String>,
         deviceLabel: String,
@@ -309,13 +352,14 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun updatePaperSolved(
+    override suspend fun updatePaperSolved(
         sessionId: String,
         paperId: String,
         title: String,
         subject: String,
         language: PreferredLanguage,
         questions: List<SolvedQuestion>,
+        pipelineTraceSummary: String,
     ): Result<Unit> {
         var path = "sessions/$sessionId/papers/$paperId"
         return try {
@@ -326,13 +370,14 @@ class PaperSessionRepository(
 
             val safeTitle = title.trim().take(120).ifBlank { "Solved Paper" }
             val safeSubject = subject.trim().take(60)
+            val safeTraceSummary = pipelineTraceSummary.trim().take(1200)
             val metadata = DocumentMetadataSnapshot.conservativeForUpdate(
                 sessionId = sessionId,
                 title = safeTitle,
                 subject = safeSubject,
                 language = language.name,
                 authorUid = uid,
-            )
+            ).copy(pipelineTraceSummary = safeTraceSummary)
             val boundedQuestions = questions.take(30)
             val prepared = FirestoreDocumentBudget.prepareSolvedPayload(
                 metadata = metadata,
@@ -360,17 +405,44 @@ class PaperSessionRepository(
                         if (q.blocksJson.isNotBlank()) {
                             put("blocksJson", q.blocksJson)
                         }
+                        if (q.academicDomain.isNotBlank()) {
+                            put("academicDomain", q.academicDomain.take(64))
+                        }
+                        if (q.taskIntent.isNotBlank()) {
+                            put("taskIntent", q.taskIntent.take(64))
+                        }
+                        if (q.verificationStatus.isNotBlank()) {
+                            put("verificationStatus", q.verificationStatus.take(40))
+                        }
+                        if (q.verificationSummaryJson.isNotBlank()) {
+                            put("verificationSummaryJson", q.verificationSummaryJson.take(800))
+                        }
+                        if (q.correctionSummaryJson.isNotBlank()) {
+                            put("correctionSummaryJson", q.correctionSummaryJson.take(800))
+                        }
+                        if (q.visualUncertaintyLevel.isNotBlank()) {
+                            put("visualUncertaintyLevel", q.visualUncertaintyLevel.take(40))
+                        }
+                        if (q.hasUnverifiedScope) {
+                            put("hasUnverifiedScope", true)
+                        }
+                        if (q.presentationProfileId.isNotBlank()) {
+                            put("presentationProfileId", q.presentationProfileId.take(80))
+                        }
                     }
                 }
-                return mapOf(
-                    "status" to PaperStatus.SOLVED.name,
-                    "title" to safeTitle,
-                    "subject" to safeSubject,
-                    "language" to language.name,
-                    "questions" to questionMaps,
-                    "errorMessage" to FieldValue.delete(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
+                return buildMap {
+                    put("status", PaperStatus.SOLVED.name)
+                    put("title", safeTitle)
+                    put("subject", safeSubject)
+                    put("language", language.name)
+                    put("questions", questionMaps)
+                    if (safeTraceSummary.isNotBlank()) {
+                        put("pipelineTraceSummary", safeTraceSummary)
+                    }
+                    put("errorMessage", FieldValue.delete())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
             }
 
             try {
@@ -401,7 +473,7 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun updatePaperFailed(
+    override suspend fun updatePaperFailed(
         sessionId: String,
         paperId: String,
         errorMessage: String,
@@ -430,7 +502,7 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun markPaperSolving(
+    override suspend fun markPaperSolving(
         sessionId: String,
         paperId: String,
     ): Result<Unit> {
@@ -460,7 +532,7 @@ class PaperSessionRepository(
      * Propagates updated parent session memberUids onto existing papers so newly joined
      * accounts immediately receive past papers in the shared session.
      */
-    suspend fun syncPaperMembers(sessionId: String, memberUids: List<String>, paperId: String): Result<Unit> {
+    override suspend fun syncPaperMembers(sessionId: String, memberUids: List<String>, paperId: String): Result<Unit> {
         var path = "sessions/$sessionId/papers/$paperId"
         return try {
             requireUserId()
@@ -482,7 +554,7 @@ class PaperSessionRepository(
         }
     }
 
-    suspend fun deletePaper(sessionId: String, paperId: String): Result<Unit> {
+    override suspend fun deletePaper(sessionId: String, paperId: String): Result<Unit> {
         var path = "sessions/$sessionId/papers/$paperId"
         return try {
             requireUserId()
@@ -503,7 +575,7 @@ class PaperSessionRepository(
      * Read-only server round-trip probe used by the on-device Debug Diagnostics screen.
      * Bypasses local cache via Source.SERVER to verify live Firestore connectivity and rules.
      */
-    suspend fun pingSessionServer(sessionId: String): Result<Pair<Long, Boolean>> {
+    override suspend fun pingSessionServer(sessionId: String): Result<Pair<Long, Boolean>> {
         val targetPath = if (SESSION_ID_REGEX.matches(sessionId)) {
             "sessions/$sessionId"
         } else {

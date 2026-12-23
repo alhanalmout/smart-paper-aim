@@ -246,10 +246,10 @@ class ProblemUnderstandingEngine(
         val physicsHits = countMatches(
             lower,
             listOf(
-                "velocity", "acceleration", "displacement", "momentum", "kinetic energy", "potential energy",
+                "velocity", "speed", "average speed", "distance", "acceleration", "displacement", "momentum", "kinetic energy", "potential energy",
                 "force", "newton", "mass", "friction", "gravity", "projectile", "torque", "thermodynamics",
                 "wavelength", "frequency", "optics", "refraction", "magnetic", "work done", "power",
-                "سرعة", "تسارع", "قوة", "كتلة", "طاقة", "فيزياء",
+                "سرعة", "مسافة", "تسارع", "قوة", "كتلة", "طاقة", "فيزياء",
             ),
         ) + (if (Regex("\\b\\d+(?:\\.\\d+)?\\s*(?:m/s|m/s\\^2|m/s²|kg|n|j|w|pa)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) 2 else 0)
         addIfPositive(AcademicDomain.PHYSICS, physicsHits * 3, "Mechanics / Electromagnetism / General Physics")
@@ -338,7 +338,7 @@ class ProblemUnderstandingEngine(
             (if (artifacts.formulaSnippets.isNotEmpty()) 3 else 0)
         addIfPositive(AcademicDomain.MATHEMATICS, mathHits * 2, "Algebra / Calculus / Linear Algebra")
 
-        val chemHits = countMatches(lower, listOf("molarity", "mole", "stoichiometry", "ph ", "titration", "enthalpy", "gibbs", "equilibrium constant", "oxidation", "reduction"))
+        val chemHits = countMatches(lower, listOf("molarity", "molar mass", "molecular weight", "g/mol", "mole", "stoichiometry", "ph ", "titration", "enthalpy", "gibbs", "equilibrium constant", "oxidation", "reduction"))
         addIfPositive(AcademicDomain.CHEMISTRY, chemHits * 3, "General Chemistry")
 
         val bioHits = countMatches(lower, listOf("mitosis", "meiosis", "dna", "rna", "transcription", "translation", "enzyme", "punnett", "cellular respiration", "photosynthesis"))

@@ -82,12 +82,28 @@ private val BLOCKED_FINISH_REASONS = setOf(
     FinishReason.IMAGE_RECITATION,
 )
 
+/**
+ * Per-question extraction and validator metadata preserved from Gemini parsing
+ * so downstream Phase 4-8 engines consume real signals without re-calling Gemini.
+ */
+data class QuestionExtractionArtifacts(
+    val mathValidation: MathValidationResult? = null,
+    val programmingValidation: ProgrammingValidationResult? = null,
+    val visualValidation: VisualUnderstandingResult? = null,
+    val mathVerificationRawJson: String = "",
+    val programmingVerificationRawJson: String = "",
+    val visualExtractionRawJson: String = "",
+    val preAnnotationQuestion: SolvedQuestion? = null,
+)
+
 data class PaperSolutionResult(
     val title: String,
     val subject: String,
     val detectedLanguage: PreferredLanguage,
     val questions: List<SolvedQuestion>,
     val modelUsed: String,
+    val questionArtifacts: List<QuestionExtractionArtifacts> = emptyList(),
+    val imageQuality: com.example.camera.ImageQualityAssessment? = null,
 )
 
 internal enum class SolverAttemptMode(val modelName: String) {
@@ -121,7 +137,7 @@ internal sealed interface StopAction {
 class GeminiPaperSolver internal constructor(
     private val codeExecutionSandbox: CodeExecutionSandbox = NoOpCodeExecutionSandbox,
     private val customAttemptRunner: (suspend (SolverAttemptMode, Content, (String) -> Unit) -> SolverStreamOutcome)?,
-) {
+) : com.example.pipeline.PaperSolverGateway {
     constructor() : this(
         codeExecutionSandbox = NoOpCodeExecutionSandbox,
         customAttemptRunner = null,
@@ -663,10 +679,10 @@ class GeminiPaperSolver internal constructor(
         SolverAttemptMode.PRIMARY_BASIC_SCHEMA -> primaryBasicModel
     }
 
-    suspend fun solvePaperImage(
+    override suspend fun solvePaperImage(
         bitmap: Bitmap,
         preferredLanguage: PreferredLanguage,
-        onProgress: (String) -> Unit = {},
+        onProgress: (String) -> Unit,
     ): Result<PaperSolutionResult> {
         val preparedImage = com.example.camera.PaperImageProcessor.prepareImageForUnderstanding(bitmap)
         val processedBitmap = preparedImage.bitmap
@@ -1118,6 +1134,7 @@ class GeminiPaperSolver internal constructor(
             val validations = mutableListOf<MathValidationResult>()
             val programmingValidations = mutableListOf<ProgrammingValidationResult>()
             val visualValidations = mutableListOf<VisualUnderstandingResult>()
+            val questionArtifacts = mutableListOf<QuestionExtractionArtifacts>()
             val maxItems = minOf(questionsArray.length(), 30)
             for (i in 0 until maxItems) {
                 val obj = questionsArray.optJSONObject(i) ?: continue
@@ -1171,6 +1188,17 @@ class GeminiPaperSolver internal constructor(
                 validations.add(validationResult)
                 programmingValidations.add(programmingResult)
                 visualValidations.add(visualResult)
+                questionArtifacts.add(
+                    QuestionExtractionArtifacts(
+                        mathValidation = validationResult,
+                        programmingValidation = programmingResult,
+                        visualValidation = visualResult,
+                        mathVerificationRawJson = mathVerificationObj?.toString().orEmpty(),
+                        programmingVerificationRawJson = programmingVerificationObj?.toString().orEmpty(),
+                        visualExtractionRawJson = visualExtractionObj?.toString().orEmpty(),
+                        preAnnotationQuestion = solvedQuestion,
+                    )
+                )
             }
 
             return ParsedAndValidatedSolution(
@@ -1180,6 +1208,8 @@ class GeminiPaperSolver internal constructor(
                     detectedLanguage = detectedLanguage,
                     questions = questions,
                     modelUsed = modelUsed,
+                    questionArtifacts = questionArtifacts,
+                    imageQuality = imageQuality,
                 ),
                 validations = validations,
                 programmingValidations = programmingValidations,

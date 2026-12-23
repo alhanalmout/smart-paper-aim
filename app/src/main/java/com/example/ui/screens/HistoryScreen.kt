@@ -198,6 +198,9 @@ fun HistoryScreen(
                                         paper = detailPaper,
                                         onRetry = { viewModel.retryPaper(detailPaper) },
                                         onCopied = { viewModel.emitMessage("Solution copied to clipboard.") },
+                                        presentationContextProvider = { index, question, parsed ->
+                                            viewModel.getPresentationContext(detailPaper.id, index, question, parsed)
+                                        },
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }

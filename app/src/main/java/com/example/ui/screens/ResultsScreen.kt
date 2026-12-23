@@ -78,6 +78,7 @@ import com.example.presentation.PresentationElementKind
 import com.example.presentation.PresentationPlan
 import com.example.presentation.PresentationSectionRole
 import com.example.orchestrator.ConsolidatedVerificationStatus
+import com.example.pipeline.PipelineMetadataSerializer
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.ParsedSolution
 import com.example.ui.solution.SolutionBlockRegistry
@@ -110,9 +111,13 @@ fun ResultsScreen(
 ) {
     val papersState by viewModel.papersState.collectAsStateWithLifecycle()
     val selectedPaperId by viewModel.selectedPaperId.collectAsStateWithLifecycle()
+    val localFallbacks by viewModel.localSolvedFallbacks.collectAsStateWithLifecycle()
 
     val papers = (papersState as? UiState.Success)?.data.orEmpty()
-    val selectedPaper = papers.firstOrNull { it.id == selectedPaperId } ?: papers.firstOrNull()
+    val remoteSelected = papers.firstOrNull { it.id == selectedPaperId } ?: papers.firstOrNull()
+    val selectedPaper = remoteSelected?.let { localFallbacks[it.id] ?: it }
+        ?: selectedPaperId?.let { localFallbacks[it] }
+        ?: localFallbacks.values.firstOrNull()
 
     Column(
         modifier = modifier
@@ -128,12 +133,37 @@ fun ResultsScreen(
 
         when (papersState) {
             is UiState.Loading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+                if (selectedPaper != null) {
+                    PaperSolutionDetailContent(
+                        paper = selectedPaper,
+                        onRetry = { viewModel.retryPaper(selectedPaper) },
+                        onCopied = { viewModel.emitMessage("Solution copied to clipboard.") },
+                        presentationContextProvider = { index, question, parsed ->
+                            viewModel.getPresentationContext(selectedPaper.id, index, question, parsed)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
                 }
             }
             is UiState.Error -> {
-                ErrorCard(message = (papersState as UiState.Error).message)
+                if (selectedPaper != null) {
+                    ErrorCard(message = (papersState as UiState.Error).message)
+                    PaperSolutionDetailContent(
+                        paper = selectedPaper,
+                        onRetry = { viewModel.retryPaper(selectedPaper) },
+                        onCopied = { viewModel.emitMessage("Solution copied to clipboard.") },
+                        presentationContextProvider = { index, question, parsed ->
+                            viewModel.getPresentationContext(selectedPaper.id, index, question, parsed)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    ErrorCard(message = (papersState as UiState.Error).message)
+                }
             }
             is UiState.Success -> {
                 if (selectedPaper == null) {
@@ -143,6 +173,9 @@ fun ResultsScreen(
                         paper = selectedPaper,
                         onRetry = { viewModel.retryPaper(selectedPaper) },
                         onCopied = { viewModel.emitMessage("Solution copied to clipboard.") },
+                        presentationContextProvider = { index, question, parsed ->
+                            viewModel.getPresentationContext(selectedPaper.id, index, question, parsed)
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -873,8 +906,12 @@ private fun IntelligentQuestionSolutionCard(
                                     .padding(top = 2.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // Separated verification status banner when Phase 7 metadata is attached
-                                presentationPlan.verificationSummary?.let { ver ->
+                                // Separated verification status banner (live Phase 7 report OR persisted read-only summary)
+                                val effectiveVerificationSummary = presentationPlan.verificationSummary
+                                    ?: remember(question.verificationStatus, question.verificationSummaryJson, question.correctionSummaryJson, question.visualUncertaintyLevel) {
+                                        PipelineMetadataSerializer.decodePersistedVerificationSummary(question)
+                                    }
+                                effectiveVerificationSummary?.let { ver ->
                                     val badgeColor = when (ver.overallStatus) {
                                         ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.secondaryContainer
                                         ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.errorContainer

@@ -86,6 +86,14 @@ data class SolvedQuestion(
     val confidenceNote: String = "",
     val questionType: String = "",
     val blocksJson: String = "",
+    val academicDomain: String = "",
+    val taskIntent: String = "",
+    val verificationStatus: String = "",
+    val verificationSummaryJson: String = "",
+    val correctionSummaryJson: String = "",
+    val visualUncertaintyLevel: String = "",
+    val hasUnverifiedScope: Boolean = false,
+    val presentationProfileId: String = "",
 )
 
 @Keep
@@ -106,6 +114,7 @@ data class PaperCapture(
     val questions: List<SolvedQuestion> = emptyList(),
     val errorMessage: String? = null,
     val localImagePath: String? = null,
+    val pipelineTraceSummary: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
