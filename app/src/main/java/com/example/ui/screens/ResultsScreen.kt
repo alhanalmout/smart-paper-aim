@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,10 +20,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -30,16 +34,21 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,13 +72,30 @@ import com.example.data.PaperCapture
 import com.example.data.PaperStatus
 import com.example.data.SolvedQuestion
 import com.example.data.UiState
+import com.example.ui.solution.AdaptiveSolutionParser
+import com.example.ui.solution.ParsedSolution
+import com.example.ui.solution.SolutionBlockRegistry
+import com.example.ui.solution.renderers.rememberDefaultSolutionBlockRegistry
 import com.example.ui.theme.ArabicFontFamily
 import com.example.ui.theme.BodyFontFamily
 import com.example.ui.theme.containsArabic
 import com.example.viewmodel.SmartPaperViewModel
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
+
+private val DEFAULT_QUESTION_PARSER: (SolvedQuestion) -> ParsedSolution = { question ->
+    AdaptiveSolutionParser.parse(
+        blocksJson = question.blocksJson,
+        steps = question.steps,
+        finalAnswer = question.finalAnswer,
+        questionText = question.questionText,
+        questionType = question.questionType,
+    )
+}
 
 @Composable
 fun ResultsScreen(
@@ -119,12 +145,16 @@ fun ResultsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PaperSolutionDetailContent(
     paper: PaperCapture,
     onRetry: () -> Unit,
     onCopied: () -> Unit,
     modifier: Modifier = Modifier,
+    parseDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    questionParser: (SolvedQuestion) -> ParsedSolution = DEFAULT_QUESTION_PARSER,
+    onParsedSolutionsReady: ((Map<Int, ParsedSolution>) -> Unit)? = null,
 ) {
     val clipboardManager = LocalClipboardManager.current
     val status = PaperStatus.fromRaw(paper.status)
@@ -133,8 +163,35 @@ fun PaperSolutionDetailContent(
     }
     val dateFormatter = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 
+    // Classic UI is always the default primary view; Intelligent UI is opt-in only.
+    var useIntelligentUi by rememberSaveable(paper.id) { mutableStateOf(false) }
+
+    // Parse all questions once off the main thread and reuse the exact same ParsedSolution instances across views.
+    val parsedSolutions by produceState<Map<Int, ParsedSolution>>(
+        initialValue = emptyMap(),
+        key1 = paper.id,
+        key2 = paper.questions,
+    ) {
+        val computed = if (paper.questions.isEmpty()) {
+            emptyMap()
+        } else {
+            withContext(parseDispatcher) {
+                paper.questions.mapIndexed { index, question ->
+                    index to questionParser(question)
+                }.toMap()
+            }
+        }
+        value = computed
+        onParsedSolutionsReady?.invoke(computed)
+    }
+
+    val blockRegistry = rememberDefaultSolutionBlockRegistry { _, text ->
+        clipboardManager.setText(AnnotatedString(text))
+        onCopied()
+    }
+
     LazyColumn(
-        modifier = modifier,
+        modifier = modifier.testTag("results_lazy_column"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(key = "header_${paper.id}") {
@@ -189,7 +246,9 @@ fun PaperSolutionDetailContent(
                         if (status == PaperStatus.SOLVED && paper.questions.isNotEmpty()) {
                             IconButton(
                                 onClick = {
-                                    clipboardManager.setText(AnnotatedString(formatPaperAsText(paper)))
+                                    clipboardManager.setText(
+                                        AnnotatedString(formatPaperAsText(paper, parsedSolutions))
+                                    )
                                     onCopied()
                                 },
                                 modifier = Modifier.testTag("copy_solution_button")
@@ -214,10 +273,10 @@ fun PaperSolutionDetailContent(
                         )
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -262,6 +321,52 @@ fun PaperSolutionDetailContent(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+
+                    if (paper.questions.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (useIntelligentUi) "Adaptive Intelligent UI" else "Classic View",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (useIntelligentUi) {
+                                OutlinedButton(
+                                    onClick = { useIntelligentUi = false },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("view_mode_toggle_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DocumentScanner,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Classic View")
+                                }
+                            } else {
+                                FilledTonalButton(
+                                    onClick = { useIntelligentUi = true },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("view_mode_toggle_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("View in Intelligent UI")
+                                }
+                            }
                         }
                     }
                 }
@@ -359,10 +464,27 @@ fun PaperSolutionDetailContent(
             items = paper.questions,
             key = { idx, q -> "${paper.id}_q_${idx}_${q.number}" }
         ) { index, question ->
-            QuestionSolutionCard(
-                question = question,
-                initiallyExpanded = index == 0
-            )
+            val parsedSolution = parsedSolutions[index]
+            if (useIntelligentUi) {
+                IntelligentQuestionSolutionCard(
+                    index = index,
+                    question = question,
+                    parsedSolution = parsedSolution,
+                    registry = blockRegistry,
+                    initiallyExpanded = index == 0,
+                    onCopyAnswer = { answerText ->
+                        clipboardManager.setText(AnnotatedString(answerText))
+                        onCopied()
+                    },
+                )
+            } else {
+                QuestionSolutionCard(
+                    index = index,
+                    question = question,
+                    parsedSolution = parsedSolution,
+                    initiallyExpanded = index == 0,
+                )
+            }
         }
 
         item { Spacer(Modifier.height(16.dp)) }
@@ -371,14 +493,26 @@ fun PaperSolutionDetailContent(
 
 @Composable
 private fun QuestionSolutionCard(
+    index: Int,
     question: SolvedQuestion,
+    parsedSolution: ParsedSolution?,
     initiallyExpanded: Boolean,
 ) {
-    var expanded by remember { mutableStateOf(initiallyExpanded) }
+    var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
     val isRtl = remember(question.questionText, question.finalAnswer) {
         containsArabic(question.questionText) || containsArabic(question.finalAnswer)
     }
     val textFamily = if (isRtl) ArabicFontFamily else BodyFontFamily
+    val displaySteps = remember(question.steps, parsedSolution) {
+        val cleanSteps = question.steps.filter {
+            it.isNotBlank() && !AdaptiveSolutionParser.isLikelyRawJson(it)
+        }
+        if (cleanSteps.isNotEmpty()) {
+            cleanSteps
+        } else {
+            parsedSolution?.let { AdaptiveSolutionParser.toReadableSteps(it.blocks) }.orEmpty()
+        }
+    }
 
     CompositionLocalProvider(
         LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -387,7 +521,9 @@ private fun QuestionSolutionCard(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(18.dp),
             tonalElevation = 1.dp,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("classic_question_card_$index")
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -412,12 +548,14 @@ private fun QuestionSolutionCard(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { expanded = !expanded }
                             .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("classic_expand_toggle_$index")
                     ) {
                         Text(
-                            text = if (expanded) "Hide steps" else "Show ${question.steps.size} steps",
+                            text = if (expanded) "Hide steps" else "Show ${displaySteps.size} steps",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -470,7 +608,7 @@ private fun QuestionSolutionCard(
                     }
                 }
 
-                AnimatedVisibility(visible = expanded && question.steps.isNotEmpty()) {
+                AnimatedVisibility(visible = expanded && displaySteps.isNotEmpty()) {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(top = 4.dp)
@@ -480,7 +618,7 @@ private fun QuestionSolutionCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        question.steps.forEachIndexed { idx, step ->
+                        displaySteps.forEachIndexed { idx, step ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -503,6 +641,241 @@ private fun QuestionSolutionCard(
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.weight(1f)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (question.confidenceNote.isNotBlank()) {
+                    Text(
+                        text = question.confidenceNote,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = textFamily),
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IntelligentQuestionSolutionCard(
+    index: Int,
+    question: SolvedQuestion,
+    parsedSolution: ParsedSolution?,
+    registry: SolutionBlockRegistry,
+    initiallyExpanded: Boolean,
+    onCopyAnswer: (String) -> Unit,
+) {
+    var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
+    val isRtl = remember(question.questionText, question.finalAnswer) {
+        containsArabic(question.questionText) || containsArabic(question.finalAnswer)
+    }
+    val textFamily = if (isRtl) ArabicFontFamily else BodyFontFamily
+
+    CompositionLocalProvider(
+        LocalLayoutDirection provides if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(18.dp),
+            tonalElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("intelligent_question_card_$index")
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = question.number,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (parsedSolution != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.testTag("intelligent_domain_badge_$index")
+                            ) {
+                                Text(
+                                    text = if (isRtl) {
+                                        parsedSolution.domain.arabicLabel
+                                    } else {
+                                        parsedSolution.domain.displayLabel
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = textFamily),
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { expanded = !expanded }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("intelligent_expand_toggle_$index")
+                    ) {
+                        Text(
+                            text = if (expanded) "Hide solution" else "Show solution",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                SelectionContainer {
+                    Text(
+                        text = question.questionText,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontFamily = textFamily,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                if (question.finalAnswer.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f))
+                            .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(MaterialTheme.colorScheme.secondary)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = if (isRtl) "الإجابة النهائية" else "FINAL ANSWER",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                            )
+                            SelectionContainer {
+                                Text(
+                                    text = question.finalAnswer,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { onCopyAnswer(question.finalAnswer) },
+                            modifier = Modifier.testTag("intelligent_copy_answer_$index")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.results_copy),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = expanded) {
+                    when {
+                        parsedSolution == null -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp)
+                                    .testTag("intelligent_parsing_indicator_$index"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Preparing structured solution…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        parsedSolution.blocks.isNotEmpty() -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                parsedSolution.blocks.forEach { block ->
+                                    registry.RenderBlock(block)
+                                }
+                            }
+                        }
+                        question.steps.isNotEmpty() -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(top = 2.dp)
+                            ) {
+                                question.steps.forEachIndexed { idx, step ->
+                                    if (!AdaptiveSolutionParser.isLikelyRawJson(step)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalAlignment = Alignment.Top
+                                        ) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = step,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = textFamily),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -580,19 +953,25 @@ fun ErrorCard(message: String) {
     }
 }
 
-private fun formatPaperAsText(paper: PaperCapture): String = buildString {
+private fun formatPaperAsText(
+    paper: PaperCapture,
+    parsedSolutions: Map<Int, ParsedSolution> = emptyMap(),
+): String = buildString {
     appendLine(paper.title)
     appendLine("Subject: ${paper.subject}")
     appendLine()
-    paper.questions.forEach { q ->
-        appendLine("${q.number}: ${q.questionText}")
-        appendLine("Answer: ${q.finalAnswer}")
-        if (q.steps.isNotEmpty()) {
-            appendLine("Steps:")
-            q.steps.forEachIndexed { i, step ->
-                appendLine("  ${i + 1}. $step")
-            }
-        }
+    paper.questions.forEachIndexed { index, q ->
+        val parsed = parsedSolutions[index]
+        appendLine(
+            AdaptiveSolutionParser.formatQuestionAsText(
+                number = q.number,
+                questionText = q.questionText,
+                finalAnswer = q.finalAnswer,
+                steps = q.steps,
+                blocks = parsed?.blocks.orEmpty(),
+                confidenceNote = q.confidenceNote,
+            )
+        )
         appendLine()
     }
-}
+}.trimEnd()
