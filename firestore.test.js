@@ -276,3 +276,193 @@ test("Papers: create, solve update, filtered query, member sync, and shadow-fiel
     })
   );
 });
+
+test("Papers pipelineTraceSummary: valid update, missing optional, invalid type, oversized, create preserved, and unauthorized denial", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bob = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlie = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const ts = new Date(Date.now() - 5000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("sessions").doc("SP-TRACE-1001").set({
+      ownerUid: ALICE_UID,
+      name: "Trace Audit",
+      joinPin: "5511",
+      memberUids: [ALICE_UID, BOB_UID],
+      paperCount: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    await ctx
+      .firestore()
+      .collection("sessions")
+      .doc("SP-TRACE-1001")
+      .collection("papers")
+      .doc("paper_trace")
+      .set({
+        sessionId: "SP-TRACE-1001",
+        authorUid: ALICE_UID,
+        deviceLabel: "Android Tablet",
+        memberUids: [ALICE_UID, BOB_UID],
+        imageHash: "1122334455667788",
+        source: "CAMERA_MANUAL",
+        status: "SOLVING",
+        subject: "Analyzing",
+        language: "ENGLISH",
+        title: "Analyzing paper…",
+        sharpnessScore: 120.0,
+        questions: [],
+        createdAt: ts,
+        updatedAt: ts,
+      });
+  });
+
+  const paperRef = (db) =>
+    db.collection("sessions").doc("SP-TRACE-1001").collection("papers").doc("paper_trace");
+
+  const sampleTraceJson = JSON.stringify({
+    traceId: "tr_abc12345",
+    stages: ["image_processing:executed", "initial_extraction:executed", "universal_verification:executed"],
+    tools: ["numerical_computation"],
+    engines: ["math_engine"],
+    domains: ["mathematics"],
+    verStatuses: ["verified"],
+    corrAttempted: 0,
+    corrApplied: 0,
+    profiles: ["math_default"],
+    integrityOk: true,
+    fallbacks: 0,
+    geminiCalls: 1,
+    parses: 1,
+    guidedPass: false,
+    durationMs: 4210,
+  });
+
+  // 1. Valid update WITH realistic pipelineTraceSummary
+  await assertSucceeds(
+    paperRef(alice).update({
+      status: "SOLVED",
+      title: "Solved Linear Algebra",
+      subject: "Mathematics",
+      language: "ENGLISH",
+      questions: [
+        {
+          number: "Q1",
+          questionText: "Find det([[1,2],[3,4]])",
+          finalAnswer: "-2",
+          steps: ["1*4 - 2*3 = -2"],
+          confidenceNote: "",
+          academicDomain: "mathematics",
+          verificationStatus: "verified",
+        },
+      ],
+      pipelineTraceSummary: sampleTraceJson,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // 2. Valid update WITHOUT pipelineTraceSummary (optional field omitted)
+  await assertSucceeds(
+    paperRef(alice).update({
+      title: "Solved Linear Algebra v2",
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // 3. Boundary length (4000 chars) succeeds
+  await assertSucceeds(
+    paperRef(alice).update({
+      pipelineTraceSummary: "a".repeat(4000),
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+
+  // 4. Oversized value (4001 chars) fails
+  await assertFails(
+    paperRef(alice).update({
+      pipelineTraceSummary: "a".repeat(4001),
+      updatedAt: new Date(Date.now() - 700),
+    })
+  );
+
+  // 5. Invalid types rejected (number, object, boolean, null)
+  for (const invalidVal of [12345, { traceId: "x" }, true, null]) {
+    await assertFails(
+      paperRef(alice).update({
+        pipelineTraceSummary: invalidVal,
+        updatedAt: new Date(Date.now() - 600),
+      })
+    );
+  }
+
+  // 6. Existing create restriction preserved (create with pipelineTraceSummary rejected)
+  await assertFails(
+    alice
+      .collection("sessions")
+      .doc("SP-TRACE-1001")
+      .collection("papers")
+      .doc("paper_create_with_trace")
+      .set({
+        sessionId: "SP-TRACE-1001",
+        authorUid: ALICE_UID,
+        deviceLabel: "Android Tablet",
+        memberUids: [ALICE_UID, BOB_UID],
+        imageHash: "AABBCCDDEEFF0011",
+        source: "CAMERA_MANUAL",
+        status: "SOLVING",
+        subject: "Analyzing",
+        language: "ENGLISH",
+        title: "Create with trace",
+        sharpnessScore: 100.0,
+        questions: [],
+        pipelineTraceSummary: sampleTraceJson,
+        createdAt: ts,
+        updatedAt: ts,
+      })
+  );
+
+  // 7. Unauthorized users cannot write pipelineTraceSummary
+  await assertFails(
+    paperRef(bob).update({
+      pipelineTraceSummary: sampleTraceJson,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    paperRef(charlie).update({
+      pipelineTraceSummary: sampleTraceJson,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    paperRef(unauth).update({
+      pipelineTraceSummary: sampleTraceJson,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 8. Unauthorized / immutable field modifications alongside pipelineTraceSummary rejected
+  await assertFails(
+    paperRef(alice).update({
+      pipelineTraceSummary: sampleTraceJson,
+      deviceLabel: "Spoofed Device",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    paperRef(alice).update({
+      pipelineTraceSummary: sampleTraceJson,
+      unexpectedField: "ghost",
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+  await assertFails(
+    paperRef(alice).update({
+      pipelineTraceSummary: sampleTraceJson,
+      imageHash: "DEADBEEF00000000",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});
+
