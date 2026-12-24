@@ -789,6 +789,68 @@ class GeminiPaperSolver internal constructor(
         }
     }
 
+    override suspend fun generateGuidedSolution(
+        bitmap: Bitmap,
+        preferredLanguage: PreferredLanguage,
+        guidance: com.example.pipeline.GenerationGuidanceBundle,
+        onProgress: (String) -> Unit,
+    ): Result<PaperSolutionResult> {
+        val preparedImage = com.example.camera.PaperImageProcessor.prepareImageForUnderstanding(bitmap)
+        val processedBitmap = preparedImage.bitmap
+        val effectiveImageQuality = if (bitmap.width >= 32 && bitmap.height >= 32) {
+            preparedImage.quality
+        } else {
+            null
+        }
+
+        val languageDirective = when (preferredLanguage) {
+            PreferredLanguage.AUTO -> "Respond in the same language as the worksheet (Arabic or English)."
+            PreferredLanguage.ENGLISH -> "Write the summaryTitle, question explanations, steps, and final answers in English."
+            PreferredLanguage.ARABIC -> "اكتب العنوان والشرح والخطوات والإجابة النهائية باللغة العربية الواضحة مع الحفاظ على الرموز الرياضية أو الأكواد البرمجية بدقة."
+        }
+
+        val guidedPrompt = content {
+            image(processedBitmap)
+            text(guidance.toPromptInstruction(languageDirective))
+        }
+
+        return try {
+            onProgress("Generating guided solution with Gemini…")
+            val outcome = executeAdaptiveWithModelFailover(guidedPrompt, onProgress)
+            val stopAction = evaluateStopReason(
+                finishReason = outcome.finishReason,
+                stoppedByException = outcome.stoppedByException,
+            )
+            if (stopAction != null) {
+                return Result.failure(
+                    IllegalStateException("Guided generation stopped before completion.")
+                )
+            }
+            if (outcome.text.isBlank()) {
+                return Result.failure(IllegalStateException("Gemini returned an empty guided response."))
+            }
+            val parsed = parseAndValidateSolutionJson(
+                rawJson = outcome.text,
+                modelUsed = outcome.modelUsed,
+                codeExecutionSandbox = codeExecutionSandbox,
+                imageQuality = effectiveImageQuality,
+            )
+            Result.success(applyValidationAnnotations(parsed))
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "Guided Gemini generation timed out", e)
+            Result.failure(IllegalStateException("Guided generation timed out."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Guided Gemini generation failed", e)
+            Result.failure(
+                IllegalStateException(
+                    e.localizedMessage?.take(300) ?: "Guided generation failed."
+                )
+            )
+        }
+    }
+
     private suspend fun verifyAndCorrectIfNeeded(
         bitmap: Bitmap,
         languageDirective: String,

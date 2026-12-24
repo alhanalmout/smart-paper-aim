@@ -26,19 +26,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 /**
- * Integrated Phase 9 Runtime Pipeline Coordinator connecting existing Phase 1-8 engines
- * into a single deterministic, non-duplicative execution workflow:
+ * Integrated Phase 9 Runtime Pipeline Coordinator implementing the true reasoning-to-generation
+ * workflow using existing Phase 1-8 engines with zero duplication:
  *
- * Image Processing -> Solution Generation (single Gemini call) -> Question & Visual Understanding
- * -> Autonomous Orchestration (Problem Analysis, Decomposition, Domain Intelligence,
- *    Reasoning Planning, Tool Selection & Execution)
- * -> Universal Verification -> Bounded Self-Correction -> Adaptive Presentation -> Results Handoff
- *
- * Does NOT duplicate or reimplement any existing Phase 1-8 engine logic, never logs sensitive
- * content or private chain-of-thought, and propagates coroutine cancellation cleanly.
+ * Image Processing -> Initial Extraction & Draft (Gemini pass 1)
+ * -> Question & Visual Understanding -> Autonomous Orchestration
+ *    (Problem Analysis, Decomposition, Domain Intelligence, Reasoning Planning,
+ *     Plan-Selected Tool Execution)
+ * -> Conditional Guided Generation (Gemini pass 2 ONLY when warranted by tool outputs,
+ *    decomposition, conflicts, missing/uncertain data, or complex domain guidance)
+ * -> Parsing -> Universal Verification -> Bounded Self-Correction
+ * -> Conditional Re-Parsing -> Re-Verification -> Adaptive Presentation -> Results Handoff
  */
 class SmartPaperPipelineCoordinator(
     private val solver: PaperSolverGateway,
@@ -54,6 +56,17 @@ class SmartPaperPipelineCoordinator(
     private val solutionParser: (SolvedQuestion) -> ParsedSolution = DEFAULT_PARSER,
 ) {
 
+    private data class PreGenerationEntry(
+        val index: Int,
+        val rawQuestion: SolvedQuestion,
+        val artifacts: QuestionExtractionArtifacts?,
+        val visualResult: VisualUnderstandingResult?,
+        val initialParsed: ParsedSolution,
+        val problemInput: ProblemInput,
+        val orchestrationResult: OrchestrationResult,
+        val guidance: QuestionGenerationGuidance,
+    )
+
     suspend fun execute(
         bitmap: Bitmap,
         preferredLanguage: PreferredLanguage,
@@ -64,8 +77,8 @@ class SmartPaperPipelineCoordinator(
         val stageRecords = mutableListOf<PipelineStageRecord>()
         var geminiCallCount = 0
 
-        // Stage 1: Single solution generation call (delegates image preprocessing to PaperImageProcessor)
-        val solveStart = System.nanoTime()
+        // Stage 1: Initial extraction & draft solve (delegates preprocessing to PaperImageProcessor)
+        val extractStart = System.nanoTime()
         onProgress("Analyzing paper with Gemini…")
         val solveResult = try {
             currentCoroutineContext().ensureActive()
@@ -78,21 +91,21 @@ class SmartPaperPipelineCoordinator(
         } catch (e: CancellationException) {
             stageRecords.add(
                 PipelineStageRecord(
-                    stage = PipelineStage.SOLUTION_GENERATION,
+                    stage = PipelineStage.INITIAL_EXTRACTION,
                     status = PipelineStageStatus.CANCELLED,
-                    durationMs = elapsedMs(solveStart),
-                    reason = "Cancelled during solution generation.",
+                    durationMs = elapsedMs(extractStart),
+                    reason = "Cancelled during initial extraction.",
                 )
             )
             throw e
         }
 
-        val rawSolution = solveResult.getOrElse { error ->
+        val initialSolution = solveResult.getOrElse { error ->
             stageRecords.add(
                 PipelineStageRecord(
-                    stage = PipelineStage.SOLUTION_GENERATION,
+                    stage = PipelineStage.INITIAL_EXTRACTION,
                     status = PipelineStageStatus.FAILED,
-                    durationMs = elapsedMs(solveStart),
+                    durationMs = elapsedMs(extractStart),
                     reason = error.javaClass.simpleName,
                 )
             )
@@ -102,13 +115,13 @@ class SmartPaperPipelineCoordinator(
         stageRecords.add(
             PipelineStageRecord(
                 stage = PipelineStage.IMAGE_PROCESSING,
-                status = if (rawSolution.imageQuality != null) {
+                status = if (initialSolution.imageQuality != null) {
                     PipelineStageStatus.EXECUTED
                 } else {
                     PipelineStageStatus.SKIPPED
                 },
                 durationMs = 0L,
-                reason = if (rawSolution.imageQuality != null) {
+                reason = if (initialSolution.imageQuality != null) {
                     "prepared_inside_solver_gateway"
                 } else {
                     "no_image_quality_metadata"
@@ -117,23 +130,25 @@ class SmartPaperPipelineCoordinator(
         )
         stageRecords.add(
             PipelineStageRecord(
-                stage = PipelineStage.SOLUTION_GENERATION,
+                stage = PipelineStage.INITIAL_EXTRACTION,
                 status = PipelineStageStatus.EXECUTED,
-                durationMs = elapsedMs(solveStart),
-                reason = "Model=${rawSolution.modelUsed}; questions=${rawSolution.questions.size}",
+                durationMs = elapsedMs(extractStart),
+                reason = "Model=${initialSolution.modelUsed}; questions=${initialSolution.questions.size}",
             )
         )
 
         return try {
-            val pipelineResult = processSolvedPaper(
-                paperSolution = rawSolution,
+            val result = runStages(
+                paperSolution = initialSolution,
+                guidedBitmap = bitmap,
+                preferredLanguage = preferredLanguage,
                 traceId = traceId,
                 startedNs = startedNs,
                 initialStages = stageRecords,
-                geminiCallCount = geminiCallCount,
+                initialGeminiCallCount = geminiCallCount,
                 onProgress = onProgress,
             )
-            Result.success(pipelineResult)
+            Result.success(result)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -152,6 +167,26 @@ class SmartPaperPipelineCoordinator(
         initialStages: List<PipelineStageRecord> = emptyList(),
         geminiCallCount: Int = 0,
         onProgress: (String) -> Unit = {},
+    ): PaperPipelineResult = runStages(
+        paperSolution = paperSolution,
+        guidedBitmap = null,
+        preferredLanguage = null,
+        traceId = traceId,
+        startedNs = startedNs,
+        initialStages = initialStages,
+        initialGeminiCallCount = geminiCallCount,
+        onProgress = onProgress,
+    )
+
+    private suspend fun runStages(
+        paperSolution: PaperSolutionResult,
+        guidedBitmap: Bitmap?,
+        preferredLanguage: PreferredLanguage?,
+        traceId: String,
+        startedNs: Long,
+        initialStages: List<PipelineStageRecord>,
+        initialGeminiCallCount: Int,
+        onProgress: (String) -> Unit,
     ): PaperPipelineResult {
         val stageRecords = initialStages.toMutableList()
         val toolIdsUsed = linkedSetOf<String>()
@@ -165,22 +200,22 @@ class SmartPaperPipelineCoordinator(
         var fallbackUsedCount = 0
         var allIntegrityValid = true
         var parseCount = 0
+        var geminiCallCount = initialGeminiCallCount
+        var guidedPassExecuted = false
+        var guidedPassTriggerReason = ""
         var failedStage: PipelineStage? = null
         var failureReasonSafe = ""
 
-        val questionResults = mutableListOf<QuestionPipelineResult>()
-        val enrichedQuestions = mutableListOf<SolvedQuestion>()
-
+        // Phase A: Per-question Understanding, Orchestration, Domain Intelligence, Planning & Plan-Selected Tools
+        val preGenEntries = mutableListOf<PreGenerationEntry>()
         for ((index, rawQuestion) in paperSolution.questions.withIndex()) {
             currentCoroutineContext().ensureActive()
             val artifacts = paperSolution.questionArtifacts.getOrNull(index)
             val visualResult: VisualUnderstandingResult? = artifacts?.visualValidation
 
-            // Parse ONCE per question and reuse the exact same ParsedSolution across verification & presentation
             val initialParsed = solutionParser(rawQuestion)
             parseCount++
 
-            // Stage: Question & Visual Understanding
             val vuStart = System.nanoTime()
             val problemInput = ProblemInput(
                 questionNumber = rawQuestion.number.ifBlank { "Q${index + 1}" },
@@ -212,10 +247,8 @@ class SmartPaperPipelineCoordinator(
             )
 
             currentCoroutineContext().ensureActive()
-            onProgress("Analyzing & verifying ${problemInput.questionNumber}…")
+            onProgress("Planning & analyzing ${problemInput.questionNumber}…")
 
-            // Stages: Autonomous Orchestration, Problem Analysis/Decomposition, Domain Intelligence,
-            // Reasoning Planning, Tool Selection & Execution (single orchestrate() call)
             val orchStart = System.nanoTime()
             val orchestrationResult: OrchestrationResult = orchestrator.orchestrate(problemInput)
             val orchMs = elapsedMs(orchStart)
@@ -294,40 +327,223 @@ class SmartPaperPipelineCoordinator(
                 )
             )
 
-            currentCoroutineContext().ensureActive()
+            val guidance = GenerationContextBuilder.buildQuestionGuidance(
+                questionIndex = index,
+                question = rawQuestion,
+                orchestration = orchestrationResult,
+                visualResult = visualResult,
+            )
+            preGenEntries.add(
+                PreGenerationEntry(
+                    index = index,
+                    rawQuestion = rawQuestion,
+                    artifacts = artifacts,
+                    visualResult = visualResult,
+                    initialParsed = initialParsed,
+                    problemInput = problemInput,
+                    orchestrationResult = orchestrationResult,
+                    guidance = guidance,
+                )
+            )
+        }
 
-            // Stage: Universal Verification & Bounded Self-Correction
+        // Phase B: Conditional Reasoning-Guided Gemini Solution Generation (max 1 call per paper)
+        val guidanceBundle = GenerationContextBuilder.buildBundle(preGenEntries.map { it.guidance })
+        guidedPassTriggerReason = guidanceBundle.triggerSummary
+        var activePaperSolution = paperSolution
+        var guidedSolutionByNumber: Map<String, Pair<SolvedQuestion, QuestionExtractionArtifacts?>> = emptyMap()
+        var guidedSolutionList: List<Pair<SolvedQuestion, QuestionExtractionArtifacts?>> = emptyList()
+
+        if (guidedBitmap == null || preferredLanguage == null) {
+            stageRecords.add(
+                PipelineStageRecord(
+                    stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                    status = PipelineStageStatus.SKIPPED,
+                    durationMs = 0L,
+                    reason = "no_bitmap_for_guided_pass",
+                )
+            )
+            stageRecords.add(
+                PipelineStageRecord(
+                    stage = PipelineStage.SOLUTION_GENERATION,
+                    status = PipelineStageStatus.EXECUTED,
+                    durationMs = 0L,
+                    reason = "source=provided_solution",
+                )
+            )
+        } else if (!guidanceBundle.shouldInvokeGuidedPass) {
+            stageRecords.add(
+                PipelineStageRecord(
+                    stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                    status = PipelineStageStatus.SKIPPED,
+                    durationMs = 0L,
+                    reason = guidanceBundle.triggerSummary,
+                )
+            )
+            stageRecords.add(
+                PipelineStageRecord(
+                    stage = PipelineStage.SOLUTION_GENERATION,
+                    status = PipelineStageStatus.EXECUTED,
+                    durationMs = 0L,
+                    reason = "source=initial_extraction",
+                )
+            )
+        } else {
+            val guidedStart = System.nanoTime()
+            onProgress("Generating reasoning-guided solution…")
+            val maybeGuidedResult = try {
+                currentCoroutineContext().ensureActive()
+                solver.generateGuidedSolution(
+                    bitmap = guidedBitmap,
+                    preferredLanguage = preferredLanguage,
+                    guidance = guidanceBundle,
+                    onProgress = onProgress,
+                )
+            } catch (e: CancellationException) {
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                        status = PipelineStageStatus.CANCELLED,
+                        durationMs = elapsedMs(guidedStart),
+                        reason = "Cancelled during guided generation.",
+                    )
+                )
+                throw e
+            }
+
+            if (maybeGuidedResult == null) {
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                        status = PipelineStageStatus.UNAVAILABLE,
+                        durationMs = elapsedMs(guidedStart),
+                        reason = "solver_gateway_no_guided_pass",
+                    )
+                )
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.SOLUTION_GENERATION,
+                        status = PipelineStageStatus.EXECUTED,
+                        durationMs = 0L,
+                        reason = "source=initial_extraction",
+                    )
+                )
+            } else if (maybeGuidedResult.isSuccess) {
+                val guidedPaper = maybeGuidedResult.getOrThrow()
+                geminiCallCount++
+                guidedPassExecuted = true
+                activePaperSolution = guidedPaper.copy(
+                    imageQuality = guidedPaper.imageQuality ?: paperSolution.imageQuality,
+                )
+                val pairs = guidedPaper.questions.mapIndexed { idx, q ->
+                    q to guidedPaper.questionArtifacts.getOrNull(idx)
+                }
+                guidedSolutionList = pairs
+                guidedSolutionByNumber = pairs.associateBy { (q, _) ->
+                    normalizeQuestionNumber(q.number)
+                }
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                        status = PipelineStageStatus.EXECUTED,
+                        durationMs = elapsedMs(guidedStart),
+                        reason = "model=${guidedPaper.modelUsed};triggers=${guidanceBundle.triggerSummary};questions=${guidedPaper.questions.size}",
+                    )
+                )
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.SOLUTION_GENERATION,
+                        status = PipelineStageStatus.EXECUTED,
+                        durationMs = 0L,
+                        reason = "source=guided;model=${guidedPaper.modelUsed}",
+                    )
+                )
+            } else {
+                val error = maybeGuidedResult.exceptionOrNull()
+                if (error is CancellationException) throw error
+                val errName = error?.javaClass?.simpleName ?: "GuidedGenerationError"
+                failedStage = PipelineStage.GUIDED_SOLUTION_GENERATION
+                failureReasonSafe = errName
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
+                        status = PipelineStageStatus.FAILED,
+                        durationMs = elapsedMs(guidedStart),
+                        reason = errName,
+                    )
+                )
+                // Preserve initial extracted draft honestly without claiming guided success
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.SOLUTION_GENERATION,
+                        status = PipelineStageStatus.EXECUTED,
+                        durationMs = 0L,
+                        reason = "source=initial_extraction_fallback",
+                    )
+                )
+            }
+        }
+
+        // Phase C: Verification -> Bounded Self-Correction -> Conditional Re-Parsing -> Adaptive Presentation
+        val questionResults = mutableListOf<QuestionPipelineResult>()
+        val enrichedQuestions = mutableListOf<SolvedQuestion>()
+
+        for (entry in preGenEntries) {
+            currentCoroutineContext().ensureActive()
+            val index = entry.index
+            val normalizedNum = normalizeQuestionNumber(entry.rawQuestion.number)
+            val matchedGuided: Pair<SolvedQuestion, QuestionExtractionArtifacts?>? = when {
+                !guidedPassExecuted -> null
+                normalizedNum.isNotBlank() && guidedSolutionByNumber.containsKey(normalizedNum) ->
+                    guidedSolutionByNumber[normalizedNum]
+                guidedSolutionList.size == preGenEntries.size ->
+                    guidedSolutionList.getOrNull(index)
+                else -> null
+            }
+
+            val effectiveQuestion = matchedGuided?.first ?: entry.rawQuestion
+            val effectiveArtifacts = matchedGuided?.second ?: entry.artifacts
+            val effectiveVisual = effectiveArtifacts?.visualValidation ?: entry.visualResult
+            val effectiveParsed = if (matchedGuided != null) {
+                parseCount++
+                solutionParser(effectiveQuestion)
+            } else {
+                entry.initialParsed
+            }
+
             val verStart = System.nanoTime()
-            val candidateBaseQuestion = artifacts?.preAnnotationQuestion ?: rawQuestion
+            val candidateBaseQuestion = effectiveArtifacts?.preAnnotationQuestion ?: effectiveQuestion
             val candidateSolution = CandidateSolution(
                 questionText = candidateBaseQuestion.questionText,
                 steps = candidateBaseQuestion.steps,
                 finalAnswer = candidateBaseQuestion.finalAnswer,
-                methodologyUsed = orchestrationResult.analysis.applicableMethods.firstOrNull()?.methodName.orEmpty(),
+                methodologyUsed = entry.orchestrationResult.analysis.applicableMethods.firstOrNull()?.methodName.orEmpty(),
                 sourceQuestion = candidateBaseQuestion,
-                codeSnippets = initialParsed.blocks
+                codeSnippets = effectiveParsed.blocks
                     .filterIsInstance<SolutionBlock.Code>()
                     .map { it.code },
-                tables = visualResult?.tables.orEmpty(),
+                tables = effectiveVisual?.tables.orEmpty(),
                 metadata = buildMap {
                     put("questionType", candidateBaseQuestion.questionType)
-                    put("subject", paperSolution.subject)
+                    put("subject", activePaperSolution.subject)
+                    put("solutionSource", if (matchedGuided != null) "guided" else "initial_extraction")
                 },
             )
 
             val verificationContext = VerificationContext(
-                problemInput = problemInput,
-                understanding = orchestrationResult.understanding,
-                domainIntelligence = orchestrationResult.domainIntelligence ?: orchestrationResult.analysis.domainIntelligence,
+                problemInput = entry.problemInput,
+                understanding = entry.orchestrationResult.understanding,
+                domainIntelligence = entry.orchestrationResult.domainIntelligence
+                    ?: entry.orchestrationResult.analysis.domainIntelligence,
                 solution = candidateSolution,
                 policy = verificationPolicy,
                 toolRegistry = toolRegistry,
                 toolExecutionManager = toolExecutionManager,
-                visualResult = visualResult,
-                imageQuality = paperSolution.imageQuality,
-                mathVerificationJson = parseOptionalJsonObject(artifacts?.mathVerificationRawJson),
-                programmingVerificationJson = parseOptionalJsonObject(artifacts?.programmingVerificationRawJson),
-                visualExtractionJson = parseOptionalJsonObject(artifacts?.visualExtractionRawJson),
+                visualResult = effectiveVisual,
+                imageQuality = activePaperSolution.imageQuality,
+                mathVerificationJson = parseOptionalJsonObject(effectiveArtifacts?.mathVerificationRawJson),
+                programmingVerificationJson = parseOptionalJsonObject(effectiveArtifacts?.programmingVerificationRawJson),
+                visualExtractionJson = parseOptionalJsonObject(effectiveArtifacts?.visualExtractionRawJson),
             )
 
             val correctionHistory = verificationCoordinator.verifyAndCorrect(verificationContext)
@@ -364,45 +580,42 @@ class SmartPaperPipelineCoordinator(
                 )
             )
 
-            // Apply evidence-backed correction strictly when non-speculative correction was applied
-            // and never erase verification warnings or fabricate VERIFIED status.
             val correctedAnswer = if (correctionHistory.wasCorrected &&
                 correctionHistory.finalSolution.finalAnswer.isNotBlank() &&
-                !rawQuestion.finalAnswer.startsWith("Unverified", ignoreCase = true)
+                !effectiveQuestion.finalAnswer.startsWith("Unverified", ignoreCase = true)
             ) {
                 correctionHistory.finalSolution.finalAnswer
             } else {
-                rawQuestion.finalAnswer
+                effectiveQuestion.finalAnswer
             }
             val correctedSteps = if (correctionHistory.wasCorrected &&
                 correctionHistory.finalSolution.steps.isNotEmpty()
             ) {
                 correctionHistory.finalSolution.steps
             } else {
-                rawQuestion.steps
+                effectiveQuestion.steps
             }
 
-            val updatedBeforeMetadata = rawQuestion.copy(
+            val updatedBeforeMetadata = effectiveQuestion.copy(
                 finalAnswer = correctedAnswer,
                 steps = correctedSteps,
             )
 
-            // Only re-parse if self-correction actually mutated steps/finalAnswer text; otherwise reuse exact initialParsed instance!
-            val finalParsed = if (correctedAnswer != rawQuestion.finalAnswer || correctedSteps != rawQuestion.steps) {
+            val finalParsed = if (correctedAnswer != effectiveQuestion.finalAnswer || correctedSteps != effectiveQuestion.steps) {
                 parseCount++
                 solutionParser(updatedBeforeMetadata)
             } else {
-                initialParsed
+                effectiveParsed
             }
 
             val enrichedQuestion = updatedBeforeMetadata.copy(
-                academicDomain = orchestrationResult.understanding.primaryDomain.key,
-                taskIntent = orchestrationResult.understanding.taskIntent.key,
+                academicDomain = entry.orchestrationResult.understanding.primaryDomain.key,
+                taskIntent = entry.orchestrationResult.understanding.taskIntent.key,
                 verificationStatus = finalReport.overallStatus.key,
                 verificationSummaryJson = PipelineMetadataSerializer.encodeVerificationSummary(finalReport),
                 correctionSummaryJson = PipelineMetadataSerializer.encodeCorrectionSummary(correctionHistory),
-                visualUncertaintyLevel = visualResult?.overallUncertainty?.key
-                    ?: orchestrationResult.understanding.visualUncertainty.key,
+                visualUncertaintyLevel = effectiveVisual?.overallUncertainty?.key
+                    ?: entry.orchestrationResult.understanding.visualUncertainty.key,
                 hasUnverifiedScope = finalReport.unverifiedScope.isNotEmpty() ||
                     !finalReport.canClaimIndependentlyVerified ||
                     finalReport.overallStatus != ConsolidatedVerificationStatus.VERIFIED,
@@ -410,18 +623,17 @@ class SmartPaperPipelineCoordinator(
 
             currentCoroutineContext().ensureActive()
 
-            // Stage: Adaptive Presentation (receives exact same finalParsed instance — zero Gemini calls!)
             val presStart = System.nanoTime()
             val presentationContext = PresentationContext(
                 question = enrichedQuestion,
                 parsedSolution = finalParsed,
-                academicDomainHint = orchestrationResult.understanding.primaryDomain,
-                taskIntent = orchestrationResult.understanding.taskIntent,
-                domainIntelligence = orchestrationResult.domainIntelligence,
-                reasoningArtifact = orchestrationResult.reasoningArtifact,
+                academicDomainHint = entry.orchestrationResult.understanding.primaryDomain,
+                taskIntent = entry.orchestrationResult.understanding.taskIntent,
+                domainIntelligence = entry.orchestrationResult.domainIntelligence,
+                reasoningArtifact = entry.orchestrationResult.reasoningArtifact,
                 verificationReport = finalReport,
                 correctionHistory = correctionHistory,
-                visualResult = visualResult,
+                visualResult = effectiveVisual,
                 questionIndex = index,
             )
             val presentationPlan = presentationEngine.present(presentationContext)
@@ -451,12 +663,12 @@ class SmartPaperPipelineCoordinator(
                     questionIndex = index,
                     question = finalQuestionWithProfile,
                     parsedSolution = finalParsed,
-                    orchestrationResult = orchestrationResult,
+                    orchestrationResult = entry.orchestrationResult,
                     verificationReport = finalReport,
                     correctionHistory = correctionHistory,
                     presentationPlan = presentationPlan,
                     presentationContext = finalPresentationContext,
-                    visualResult = visualResult,
+                    visualResult = effectiveVisual,
                 )
             )
         }
@@ -487,15 +699,20 @@ class SmartPaperPipelineCoordinator(
             failureReasonSafe = failureReasonSafe,
             geminiCallCount = geminiCallCount,
             parseCount = parseCount,
+            guidedPassExecuted = guidedPassExecuted,
+            guidedPassTriggerReason = guidedPassTriggerReason,
             totalDurationMs = elapsedMs(startedNs),
         )
 
         return PaperPipelineResult(
-            paperSolution = paperSolution.copy(questions = enrichedQuestions),
+            paperSolution = activePaperSolution.copy(questions = enrichedQuestions),
             questionResults = questionResults,
             trace = trace,
         )
     }
+
+    private fun normalizeQuestionNumber(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), "")
 
     private fun parseOptionalJsonObject(raw: String?): JSONObject? {
         if (raw.isNullOrBlank()) return null

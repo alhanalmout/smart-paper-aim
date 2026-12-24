@@ -24,6 +24,18 @@ interface PaperSolverGateway {
         preferredLanguage: PreferredLanguage,
         onProgress: (String) -> Unit = {},
     ): Result<PaperSolutionResult>
+
+    /**
+     * Optional conditional reasoning-guided generation pass.
+     * Receives the original image plus structured Phase 4-6 planning, domain intelligence,
+     * and verified tool outputs. Returns null when the gateway does not implement a guided pass.
+     */
+    suspend fun generateGuidedSolution(
+        bitmap: Bitmap,
+        preferredLanguage: PreferredLanguage,
+        guidance: GenerationGuidanceBundle,
+        onProgress: (String) -> Unit = {},
+    ): Result<PaperSolutionResult>? = null
 }
 
 /**
@@ -31,12 +43,14 @@ interface PaperSolverGateway {
  */
 enum class PipelineStage(val key: String) {
     IMAGE_PROCESSING("image_processing"),
+    INITIAL_EXTRACTION("initial_extraction"),
     QUESTION_AND_VISUAL_UNDERSTANDING("question_and_visual_understanding"),
     AUTONOMOUS_ORCHESTRATION("autonomous_orchestration"),
     PROBLEM_ANALYSIS_AND_DECOMPOSITION("problem_analysis_and_decomposition"),
     DOMAIN_INTELLIGENCE("domain_intelligence"),
     REASONING_PLANNING("reasoning_planning"),
     TOOL_SELECTION_AND_EXECUTION("tool_selection_and_execution"),
+    GUIDED_SOLUTION_GENERATION("guided_solution_generation"),
     SOLUTION_GENERATION("solution_generation"),
     UNIVERSAL_VERIFICATION("universal_verification"),
     BOUNDED_SELF_CORRECTION("bounded_self_correction"),
@@ -85,6 +99,8 @@ data class PipelineTrace(
     val failureReasonSafe: String = "",
     val geminiCallCount: Int = 0,
     val parseCount: Int = 0,
+    val guidedPassExecuted: Boolean = false,
+    val guidedPassTriggerReason: String = "",
     val totalDurationMs: Long = 0L,
 ) {
     fun countStageExecutions(stage: PipelineStage, questionIndex: Int? = null): Int =
@@ -116,6 +132,8 @@ data class PipelineTrace(
             if (failedStage != null) put("failedStage", failedStage.key)
             put("geminiCalls", geminiCallCount)
             put("parses", parseCount)
+            put("guidedPass", guidedPassExecuted)
+            if (guidedPassTriggerReason.isNotBlank()) put("guidedTrigger", guidedPassTriggerReason.take(80))
             put("durationMs", totalDurationMs)
         }
         val compact = obj.toString()
