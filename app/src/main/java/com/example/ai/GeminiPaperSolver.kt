@@ -27,6 +27,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 private const val TAG = "GeminiPaperSolver"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
@@ -96,6 +99,38 @@ data class QuestionExtractionArtifacts(
     val preAnnotationQuestion: SolvedQuestion? = null,
 )
 
+/**
+ * Canonical privacy-safe failure categories preserved from [GeminiPaperSolver] across the pipeline.
+ */
+enum class SolverFailureCategory(val safeKey: String) {
+    TIMEOUT("timeout"),
+    NETWORK_ERROR("network_error"),
+    QUOTA_EXCEEDED("quota_exceeded"),
+    REQUEST_TIMEOUT("request_timeout"),
+    AUTH_OR_APP_CHECK("auth_or_app_check"),
+    SCHEMA_REJECTED("schema_rejected"),
+    SERVER_ERROR("server_error"),
+    RESPONSE_BLOCKED("response_blocked"),
+    RESPONSE_STOPPED("response_stopped"),
+    EMPTY_RESPONSE("empty_response"),
+    INVALID_RESPONSE("invalid_response"),
+    INVALID_BITMAP("invalid_bitmap"),
+    UNEXPECTED_ERROR("unexpected_error"),
+}
+
+/**
+ * Typed exception preserving original root causes, canonical failure categories, and failover
+ * provenance without converting failures into generic [IllegalStateException].
+ */
+class SolverFailureException(
+    val category: SolverFailureCategory,
+    message: String,
+    cause: Throwable? = null,
+    val failoverAttempted: Boolean = false,
+    val attemptedModel: String? = null,
+    val primaryFailureCategory: SolverFailureCategory? = null,
+) : Exception(message, cause)
+
 data class PaperSolutionResult(
     val title: String,
     val subject: String,
@@ -104,6 +139,9 @@ data class PaperSolutionResult(
     val modelUsed: String,
     val questionArtifacts: List<QuestionExtractionArtifacts> = emptyList(),
     val imageQuality: com.example.camera.ImageQualityAssessment? = null,
+    val usedModelFailover: Boolean = false,
+    val primaryFailureCategory: String? = null,
+    val usedCompactFallbackSchema: Boolean = false,
 )
 
 internal enum class SolverAttemptMode(val modelName: String) {
@@ -120,6 +158,8 @@ internal data class SolverStreamOutcome(
     val finishReason: FinishReason?,
     val modelUsed: String,
     val stoppedByException: Boolean = false,
+    val usedModelFailover: Boolean = false,
+    val primaryFailureCategory: String? = null,
 )
 
 internal data class ParsedAndValidatedSolution(
@@ -131,8 +171,17 @@ internal data class ParsedAndValidatedSolution(
 
 internal sealed interface StopAction {
     data object RetryWithBasicSchema : StopAction
-    data class Fail(val message: String) : StopAction
+    data class Fail(
+        val message: String,
+        val category: SolverFailureCategory,
+    ) : StopAction
 }
+
+private class FailoverExhaustedException(
+    val primaryCategory: SolverFailureCategory,
+    val fallbackError: Throwable,
+    val attemptedModel: String,
+) : Exception(fallbackError.message, fallbackError)
 
 class GeminiPaperSolver internal constructor(
     private val codeExecutionSandbox: CodeExecutionSandbox = NoOpCodeExecutionSandbox,
@@ -629,6 +678,11 @@ class GeminiPaperSolver internal constructor(
                  and populate `programmingVerification`. Generate complete compilable code in requested language
                  with all requested classes, constructors, getters/setters, methods, `main`, and bound table rows.
                - Multiple Choice: `mcq` (`options` with `isCorrect: true`) and `explanation`.
+            - MATH FORMATTING: In prose fields (`steps`, `finalAnswer`, `paragraph`, `list`, `callout`, `mcq`,
+              and `substitution` `law`/`substitution`), wrap mathematical expressions, fractions, summations,
+              subscripts, superscripts, roots, and scientific notation in `${'$'}...${'$'}` using clean KaTeX-compatible
+              LaTeX (e.g. `${'$'}\sum_{i=1}^{n} RTT_i + 2 \cdot RTT_0${'$'}`, `${'$'}2.4 \times 10^8\text{ m/s}${'$'}`) instead of
+              pseudo-math prose like `sum from i=1 to n`. Keep `formula.latex` pure LaTeX without `${'$'}${'$'}`.
             - STRICT RULE: Never fabricate `gantt`, `chart`, `table`, or missing values. Support Arabic and
               English natively (keep LaTeX, code identifiers, and numeric units accurate).
             - If the image is too blurry, cropped, or contains no readable question, explain clearly what is
@@ -684,6 +738,14 @@ class GeminiPaperSolver internal constructor(
         preferredLanguage: PreferredLanguage,
         onProgress: (String) -> Unit,
     ): Result<PaperSolutionResult> {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return Result.failure(
+                SolverFailureException(
+                    category = SolverFailureCategory.INVALID_BITMAP,
+                    message = "Provided bitmap is recycled or invalid.",
+                )
+            )
+        }
         val preparedImage = com.example.camera.PaperImageProcessor.prepareImageForUnderstanding(bitmap)
         val processedBitmap = preparedImage.bitmap
         val effectiveImageQuality = if (bitmap.width >= 32 && bitmap.height >= 32) {
@@ -731,11 +793,24 @@ class GeminiPaperSolver internal constructor(
                     basicPrompt = basicRetryPrompt,
                     onProgress = onProgress,
                     imageQuality = effectiveImageQuality,
+                    priorFailoverAttempted = primaryOutcome.usedModelFailover,
+                    priorFailureCategory = primaryOutcome.primaryFailureCategory,
+                    attemptedModel = primaryOutcome.modelUsed,
                 )
             }
 
             if (primaryOutcome.text.isBlank()) {
-                return Result.failure(IllegalStateException("Gemini returned an empty response."))
+                return Result.failure(
+                    SolverFailureException(
+                        category = SolverFailureCategory.EMPTY_RESPONSE,
+                        message = "Gemini returned an empty response.",
+                        failoverAttempted = primaryOutcome.usedModelFailover,
+                        attemptedModel = primaryOutcome.modelUsed,
+                        primaryFailureCategory = primaryOutcome.primaryFailureCategory?.let { safe ->
+                            SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                        },
+                    )
+                )
             }
 
             val parsedOutcome = try {
@@ -744,6 +819,8 @@ class GeminiPaperSolver internal constructor(
                     modelUsed = primaryOutcome.modelUsed,
                     codeExecutionSandbox = codeExecutionSandbox,
                     imageQuality = effectiveImageQuality,
+                    usedModelFailover = primaryOutcome.usedModelFailover,
+                    primaryFailureCategory = primaryOutcome.primaryFailureCategory,
                 )
             } catch (parseErr: Exception) {
                 Log.w(TAG, "Primary structured JSON parse failed; attempting basic schema fallback", parseErr)
@@ -752,6 +829,8 @@ class GeminiPaperSolver internal constructor(
                     reasonLabel = "Structured response was incomplete; retrying compact format…",
                     onProgress = onProgress,
                     imageQuality = effectiveImageQuality,
+                    priorFailoverAttempted = primaryOutcome.usedModelFailover,
+                    priorFailureCategory = SolverFailureCategory.INVALID_RESPONSE.safeKey,
                 )
             }
 
@@ -766,9 +845,24 @@ class GeminiPaperSolver internal constructor(
             Result.success(finalValidated)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Gemini solving timed out after fallback attempt", e)
-            Result.failure(IllegalStateException("Solving timed out. Check your connection and tap Retry."))
+            Result.failure(
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "Solving timed out. Check your connection and try again.",
+                    failoverAttempted = false,
+                    attemptedModel = PRIMARY_MODEL,
+                )
+            )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FailoverExhaustedException) {
+            Log.e(TAG, "Gemini solving failed after model failover", e.fallbackError)
+            Result.failure(
+                wrapFailoverExhausted(
+                    exhausted = e,
+                    defaultMessage = "AI solving failed. Check your network and try again.",
+                )
+            )
         } catch (e: Exception) {
             if (isSchemaRejectionFailure(e)) {
                 Log.w(TAG, "Adaptive schema rejected by server; retrying once with basicSolutionSchema", e)
@@ -777,13 +871,17 @@ class GeminiPaperSolver internal constructor(
                     reasonLabel = "Switching to compatibility schema…",
                     onProgress = onProgress,
                     imageQuality = effectiveImageQuality,
+                    priorFailoverAttempted = false,
+                    priorFailureCategory = SolverFailureCategory.SCHEMA_REJECTED.safeKey,
                 )
             }
             Log.e(TAG, "Gemini solving failed", e)
             Result.failure(
-                IllegalStateException(
-                    e.localizedMessage?.take(300)
-                        ?: "AI solving failed. Check your network and try again."
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "AI solving failed. Check your network and try again.",
+                    failoverAttempted = false,
+                    attemptedModel = PRIMARY_MODEL,
                 )
             )
         }
@@ -795,6 +893,14 @@ class GeminiPaperSolver internal constructor(
         guidance: com.example.pipeline.GenerationGuidanceBundle,
         onProgress: (String) -> Unit,
     ): Result<PaperSolutionResult> {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return Result.failure(
+                SolverFailureException(
+                    category = SolverFailureCategory.INVALID_BITMAP,
+                    message = "Provided bitmap is recycled or invalid.",
+                )
+            )
+        }
         val preparedImage = com.example.camera.PaperImageProcessor.prepareImageForUnderstanding(bitmap)
         val processedBitmap = preparedImage.bitmap
         val effectiveImageQuality = if (bitmap.width >= 32 && bitmap.height >= 32) {
@@ -822,30 +928,85 @@ class GeminiPaperSolver internal constructor(
                 stoppedByException = outcome.stoppedByException,
             )
             if (stopAction != null) {
+                val category = (stopAction as? StopAction.Fail)?.category
+                    ?: SolverFailureCategory.RESPONSE_STOPPED
+                val message = (stopAction as? StopAction.Fail)?.message
+                    ?: "Guided generation stopped before completion."
                 return Result.failure(
-                    IllegalStateException("Guided generation stopped before completion.")
+                    SolverFailureException(
+                        category = category,
+                        message = message,
+                        failoverAttempted = outcome.usedModelFailover,
+                        attemptedModel = outcome.modelUsed,
+                        primaryFailureCategory = outcome.primaryFailureCategory?.let { safe ->
+                            SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                        },
+                    )
                 )
             }
             if (outcome.text.isBlank()) {
-                return Result.failure(IllegalStateException("Gemini returned an empty guided response."))
+                return Result.failure(
+                    SolverFailureException(
+                        category = SolverFailureCategory.EMPTY_RESPONSE,
+                        message = "Gemini returned an empty guided response.",
+                        failoverAttempted = outcome.usedModelFailover,
+                        attemptedModel = outcome.modelUsed,
+                        primaryFailureCategory = outcome.primaryFailureCategory?.let { safe ->
+                            SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                        },
+                    )
+                )
             }
-            val parsed = parseAndValidateSolutionJson(
-                rawJson = outcome.text,
-                modelUsed = outcome.modelUsed,
-                codeExecutionSandbox = codeExecutionSandbox,
-                imageQuality = effectiveImageQuality,
-            )
+            val parsed = try {
+                parseAndValidateSolutionJson(
+                    rawJson = outcome.text,
+                    modelUsed = outcome.modelUsed,
+                    codeExecutionSandbox = codeExecutionSandbox,
+                    imageQuality = effectiveImageQuality,
+                    usedModelFailover = outcome.usedModelFailover,
+                    primaryFailureCategory = outcome.primaryFailureCategory,
+                )
+            } catch (parseErr: Exception) {
+                return Result.failure(
+                    SolverFailureException(
+                        category = SolverFailureCategory.INVALID_RESPONSE,
+                        message = parseErr.localizedMessage?.take(300)
+                            ?: "Guided response JSON could not be parsed.",
+                        cause = parseErr,
+                        failoverAttempted = outcome.usedModelFailover,
+                        attemptedModel = outcome.modelUsed,
+                    )
+                )
+            }
             Result.success(applyValidationAnnotations(parsed))
         } catch (e: TimeoutCancellationException) {
             Log.w(TAG, "Guided Gemini generation timed out", e)
-            Result.failure(IllegalStateException("Guided generation timed out."))
+            Result.failure(
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "Guided generation timed out.",
+                    failoverAttempted = false,
+                    attemptedModel = PRIMARY_MODEL,
+                )
+            )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FailoverExhaustedException) {
+            Log.w(TAG, "Guided Gemini generation failed after failover", e.fallbackError)
+            Result.failure(
+                wrapFailoverExhausted(
+                    exhausted = e,
+                    defaultMessage = "Guided generation failed.",
+                )
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Guided Gemini generation failed", e)
             Result.failure(
-                IllegalStateException(
-                    e.localizedMessage?.take(300) ?: "Guided generation failed."
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "Guided generation failed.",
+                    failoverAttempted = false,
+                    attemptedModel = PRIMARY_MODEL,
                 )
             )
         }
@@ -934,11 +1095,14 @@ class GeminiPaperSolver internal constructor(
                         modelUsed = correctedStream.modelUsed,
                         codeExecutionSandbox = codeExecutionSandbox,
                         imageQuality = imageQuality,
+                        usedModelFailover = initialOutcome.result.usedModelFailover,
+                        primaryFailureCategory = initialOutcome.result.primaryFailureCategory,
                     )
                     return applyValidationAnnotations(correctedOutcome)
                 }
             } catch (e: CancellationException) {
-                throw e
+                if (e !is TimeoutCancellationException) throw e
+                Log.w(TAG, "Verification correction attempt #$attempt timed out", e)
             } catch (e: Exception) {
                 Log.w(TAG, "Verification correction attempt #$attempt failed", e)
             }
@@ -960,25 +1124,58 @@ class GeminiPaperSolver internal constructor(
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; switching to fallback", e)
-            onProgress("Retrying with fast model…")
-            withTimeout(FALLBACK_TIMEOUT_MS) {
-                runAttempt(SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE, prompt) { chars ->
-                    onProgress("Solving (fast)… ($chars chars)")
-                }
-            }
+            runFallbackAttemptWithPreservedCategory(
+                prompt = prompt,
+                primaryCategory = SolverFailureCategory.TIMEOUT,
+                onProgress = onProgress,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; switching to fallback", e)
-            onProgress("Retrying with fast model…")
-            withTimeout(FALLBACK_TIMEOUT_MS) {
+            val primaryCategory = classifyFailureCategory(e)
+            Log.w(TAG, "Primary model hit transient error (${primaryCategory.safeKey}); switching to fallback", e)
+            runFallbackAttemptWithPreservedCategory(
+                prompt = prompt,
+                primaryCategory = primaryCategory,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    private suspend fun runFallbackAttemptWithPreservedCategory(
+        prompt: Content,
+        primaryCategory: SolverFailureCategory,
+        onProgress: (String) -> Unit,
+    ): SolverStreamOutcome {
+        onProgress("Retrying with fast model…")
+        return try {
+            val outcome = withTimeout(FALLBACK_TIMEOUT_MS) {
                 runAttempt(SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE, prompt) { chars ->
                     onProgress("Solving (fast)… ($chars chars)")
                 }
             }
+            outcome.copy(
+                usedModelFailover = true,
+                primaryFailureCategory = primaryCategory.safeKey,
+            )
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw FailoverExhaustedException(
+                primaryCategory = primaryCategory,
+                fallbackError = e,
+                attemptedModel = FALLBACK_MODEL,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw FailoverExhaustedException(
+                primaryCategory = primaryCategory,
+                fallbackError = e,
+                attemptedModel = FALLBACK_MODEL,
+            )
         }
     }
 
@@ -987,14 +1184,29 @@ class GeminiPaperSolver internal constructor(
         basicPrompt: Content,
         onProgress: (String) -> Unit,
         imageQuality: com.example.camera.ImageQualityAssessment? = null,
+        priorFailoverAttempted: Boolean = false,
+        priorFailureCategory: String? = null,
+        attemptedModel: String = PRIMARY_MODEL,
     ): Result<PaperSolutionResult> = when (action) {
         is StopAction.RetryWithBasicSchema -> retryWithBasicSchema(
             basicPrompt = basicPrompt,
             reasonLabel = "Response hit token limit; retrying compact format…",
             onProgress = onProgress,
             imageQuality = imageQuality,
+            priorFailoverAttempted = priorFailoverAttempted,
+            priorFailureCategory = priorFailureCategory,
         )
-        is StopAction.Fail -> Result.failure(IllegalStateException(action.message))
+        is StopAction.Fail -> Result.failure(
+            SolverFailureException(
+                category = action.category,
+                message = action.message,
+                failoverAttempted = priorFailoverAttempted,
+                attemptedModel = attemptedModel,
+                primaryFailureCategory = priorFailureCategory?.let { safe ->
+                    SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                },
+            )
+        )
     }
 
     private suspend fun retryWithBasicSchema(
@@ -1002,6 +1214,8 @@ class GeminiPaperSolver internal constructor(
         reasonLabel: String,
         onProgress: (String) -> Unit,
         imageQuality: com.example.camera.ImageQualityAssessment? = null,
+        priorFailoverAttempted: Boolean = false,
+        priorFailureCategory: String? = null,
     ): Result<PaperSolutionResult> {
         return try {
             onProgress(reasonLabel)
@@ -1015,34 +1229,78 @@ class GeminiPaperSolver internal constructor(
                 stoppedByException = outcome.stoppedByException,
             )
             if (stopAction != null) {
-                val msg = when (stopAction) {
-                    is StopAction.RetryWithBasicSchema ->
+                val (category, msg) = when (stopAction) {
+                    is StopAction.RetryWithBasicSchema -> SolverFailureCategory.RESPONSE_STOPPED to
                         "Response exceeded the maximum token limit (MAX_TOKENS). Try capturing fewer questions at once."
-                    is StopAction.Fail -> stopAction.message
+                    is StopAction.Fail -> stopAction.category to stopAction.message
                 }
-                return Result.failure(IllegalStateException(msg))
+                return Result.failure(
+                    SolverFailureException(
+                        category = category,
+                        message = msg,
+                        failoverAttempted = priorFailoverAttempted,
+                        attemptedModel = outcome.modelUsed,
+                        primaryFailureCategory = priorFailureCategory?.let { safe ->
+                            SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                        },
+                    )
+                )
             }
             if (outcome.text.isBlank()) {
-                return Result.failure(IllegalStateException("Gemini returned an empty response."))
+                return Result.failure(
+                    SolverFailureException(
+                        category = SolverFailureCategory.EMPTY_RESPONSE,
+                        message = "Gemini returned an empty response.",
+                        failoverAttempted = priorFailoverAttempted,
+                        attemptedModel = outcome.modelUsed,
+                        primaryFailureCategory = priorFailureCategory?.let { safe ->
+                            SolverFailureCategory.entries.firstOrNull { it.safeKey == safe }
+                        },
+                    )
+                )
             }
-            val parsedBasic = parseAndValidateSolutionJson(
-                rawJson = outcome.text,
-                modelUsed = outcome.modelUsed,
-                codeExecutionSandbox = codeExecutionSandbox,
-                imageQuality = imageQuality,
-            )
-            Result.success(applyValidationAnnotations(parsedBasic))
+            val parsedBasic = try {
+                parseAndValidateSolutionJson(
+                    rawJson = outcome.text,
+                    modelUsed = outcome.modelUsed,
+                    codeExecutionSandbox = codeExecutionSandbox,
+                    imageQuality = imageQuality,
+                    usedModelFailover = priorFailoverAttempted,
+                    primaryFailureCategory = priorFailureCategory,
+                )
+            } catch (parseErr: Exception) {
+                return Result.failure(
+                    SolverFailureException(
+                        category = SolverFailureCategory.INVALID_RESPONSE,
+                        message = parseErr.localizedMessage?.take(300)
+                            ?: "Compact response JSON could not be parsed.",
+                        cause = parseErr,
+                        failoverAttempted = priorFailoverAttempted,
+                        attemptedModel = outcome.modelUsed,
+                    )
+                )
+            }
+            Result.success(markCompactFallbackProvenance(applyValidationAnnotations(parsedBasic)))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Basic schema retry timed out", e)
-            Result.failure(IllegalStateException("Solving timed out. Check your connection and tap Retry."))
+            Result.failure(
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "Solving timed out. Check your connection and try again.",
+                    failoverAttempted = priorFailoverAttempted,
+                    attemptedModel = PRIMARY_MODEL,
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Basic schema retry failed", e)
             Result.failure(
-                IllegalStateException(
-                    e.localizedMessage?.take(300)
-                        ?: "AI solving failed. Check your network and try again."
+                wrapFailure(
+                    error = e,
+                    fallbackMessage = "AI solving failed. Check your network and try again.",
+                    failoverAttempted = priorFailoverAttempted,
+                    attemptedModel = PRIMARY_MODEL,
                 )
             )
         }
@@ -1102,24 +1360,133 @@ class GeminiPaperSolver internal constructor(
 
     internal companion object {
 
-        internal fun isTransientFailure(e: Exception): Boolean {
+        internal fun isTransientFailure(e: Throwable): Boolean {
             if (e is RequestTimeoutException || e is QuotaExceededException) {
                 return true
             }
+            val message = e.message.orEmpty().lowercase()
+            if (hasNonTransientAuthOrClientMarker(message)) {
+                return false
+            }
+            if (e is UnknownHostException || e is SocketTimeoutException || e is IOException) {
+                return true
+            }
             if (e is ServerException) {
-                val message = e.message.orEmpty().lowercase()
-                if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                if (NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
                     return false
                 }
                 return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
                     TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
             }
-            return false
+            val cause = e.cause
+            return cause != null && cause !== e && isTransientFailure(cause)
+        }
+
+        private fun hasNonTransientAuthOrClientMarker(lowerMessage: String): Boolean =
+            "app check" in lowerMessage ||
+                "appcheck" in lowerMessage ||
+                "unauthorized" in lowerMessage ||
+                "unauthenticated" in lowerMessage ||
+                "permission_denied" in lowerMessage ||
+                "permission denied" in lowerMessage ||
+                "invalid api key" in lowerMessage ||
+                NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lowerMessage)
+
+        internal fun classifyFailureCategory(e: Throwable?): SolverFailureCategory {
+            if (e == null) return SolverFailureCategory.UNEXPECTED_ERROR
+            if (e is SolverFailureException) return e.category
+            if (e is TimeoutCancellationException) return SolverFailureCategory.TIMEOUT
+            if (e is QuotaExceededException) return SolverFailureCategory.QUOTA_EXCEEDED
+            if (e is RequestTimeoutException) return SolverFailureCategory.REQUEST_TIMEOUT
+            if (e is ResponseStoppedException) {
+                val reason = extractFinishReason(e)
+                return if (reason in BLOCKED_FINISH_REASONS) {
+                    SolverFailureCategory.RESPONSE_BLOCKED
+                } else {
+                    SolverFailureCategory.RESPONSE_STOPPED
+                }
+            }
+            val lower = e.message.orEmpty().lowercase()
+            if ("app check" in lower || "appcheck" in lower || "unauthenticated" in lower ||
+                "unauthorized" in lower || "permission_denied" in lower || "permission denied" in lower ||
+                Regex("\\b(?:401|403)\\b").containsMatchIn(lower)
+            ) {
+                return SolverFailureCategory.AUTH_OR_APP_CHECK
+            }
+            if (e is ServerException) {
+                return when {
+                    isSchemaRejectionFailure(e) -> SolverFailureCategory.SCHEMA_REJECTED
+                    "429" in lower || "quota" in lower || "resource_exhausted" in lower || "resource exhausted" in lower ->
+                        SolverFailureCategory.QUOTA_EXCEEDED
+                    else -> SolverFailureCategory.SERVER_ERROR
+                }
+            }
+            if (e is UnknownHostException || e is SocketTimeoutException || e is IOException) {
+                return SolverFailureCategory.NETWORK_ERROR
+            }
+            if (e is org.json.JSONException || e is IllegalArgumentException) {
+                return SolverFailureCategory.INVALID_RESPONSE
+            }
+            val cause = e.cause
+            if (cause != null && cause !== e) {
+                val causeCat = classifyFailureCategory(cause)
+                if (causeCat != SolverFailureCategory.UNEXPECTED_ERROR) {
+                    return causeCat
+                }
+            }
+            return SolverFailureCategory.UNEXPECTED_ERROR
+        }
+
+        internal fun wrapFailure(
+            error: Throwable,
+            fallbackMessage: String,
+            failoverAttempted: Boolean,
+            attemptedModel: String?,
+            primaryFailureCategory: SolverFailureCategory? = null,
+        ): SolverFailureException {
+            if (error is SolverFailureException) return error
+            val category = classifyFailureCategory(error)
+            val safeMessage = error.localizedMessage?.take(300)?.takeIf { it.isNotBlank() } ?: fallbackMessage
+            return SolverFailureException(
+                category = category,
+                message = safeMessage,
+                cause = error,
+                failoverAttempted = failoverAttempted,
+                attemptedModel = attemptedModel,
+                primaryFailureCategory = primaryFailureCategory,
+            )
+        }
+
+        private fun wrapFailoverExhausted(
+            exhausted: FailoverExhaustedException,
+            defaultMessage: String,
+        ): SolverFailureException {
+            val fallbackCat = classifyFailureCategory(exhausted.fallbackError)
+            // Preserve the original failure category when fallback hit an unclassified error,
+            // and always preserve `primaryFailureCategory` alongside the terminal cause.
+            val effectiveCategory = if (fallbackCat != SolverFailureCategory.UNEXPECTED_ERROR) {
+                fallbackCat
+            } else {
+                exhausted.primaryCategory
+            }
+            val safeMessage = exhausted.fallbackError.localizedMessage?.take(300)?.takeIf { it.isNotBlank() }
+                ?: defaultMessage
+            return SolverFailureException(
+                category = effectiveCategory,
+                message = safeMessage,
+                cause = exhausted.fallbackError,
+                failoverAttempted = true,
+                attemptedModel = exhausted.attemptedModel,
+                primaryFailureCategory = exhausted.primaryCategory,
+            )
         }
 
         internal fun isSchemaRejectionFailure(e: Exception): Boolean {
             if (e !is ServerException) return false
             val message = e.message.orEmpty().lowercase()
+            if (hasNonTransientAuthOrClientMarker(message) && !SCHEMA_ERROR_PHRASES.any { it in message }) {
+                return false
+            }
             if ("app check" in message || "401" in message || "403" in message) {
                 return false
             }
@@ -1147,10 +1514,12 @@ class GeminiPaperSolver internal constructor(
             return when {
                 finishReason == FinishReason.MAX_TOKENS -> StopAction.RetryWithBasicSchema
                 finishReason in BLOCKED_FINISH_REASONS -> StopAction.Fail(
-                    "Generation was blocked (${finishReason?.name ?: "POLICY"}) and cannot be retried."
+                    message = "Generation was blocked (${finishReason?.name ?: "POLICY"}) and cannot be retried.",
+                    category = SolverFailureCategory.RESPONSE_BLOCKED,
                 )
                 else -> StopAction.Fail(
-                    "Generation stopped before completion (${finishReason?.name ?: "UNKNOWN"})."
+                    message = "Generation stopped before completion (${finishReason?.name ?: "UNKNOWN"}).",
+                    category = SolverFailureCategory.RESPONSE_STOPPED,
                 )
             }
         }
@@ -1167,6 +1536,8 @@ class GeminiPaperSolver internal constructor(
             modelUsed: String,
             codeExecutionSandbox: CodeExecutionSandbox = NoOpCodeExecutionSandbox,
             imageQuality: com.example.camera.ImageQualityAssessment? = null,
+            usedModelFailover: Boolean = false,
+            primaryFailureCategory: String? = null,
         ): ParsedAndValidatedSolution {
             val trimmed = rawJson.trim()
             if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
@@ -1272,6 +1643,8 @@ class GeminiPaperSolver internal constructor(
                     modelUsed = modelUsed,
                     questionArtifacts = questionArtifacts,
                     imageQuality = imageQuality,
+                    usedModelFailover = usedModelFailover,
+                    primaryFailureCategory = primaryFailureCategory,
                 ),
                 validations = validations,
                 programmingValidations = programmingValidations,
@@ -1403,6 +1776,28 @@ class GeminiPaperSolver internal constructor(
                 current
             }
             return outcome.result.copy(questions = annotatedQuestions)
+        }
+
+        internal const val COMPACT_SCHEMA_FALLBACK_NOTE =
+            "Compact compatibility schema fallback was used; structured blocks, visual extraction, and domain verification payloads were omitted."
+
+        internal fun markCompactFallbackProvenance(result: PaperSolutionResult): PaperSolutionResult {
+            val annotatedQuestions = result.questions.map { q ->
+                val updatedNote = if (q.confidenceNote.contains("compact", ignoreCase = true) &&
+                    q.confidenceNote.contains("schema", ignoreCase = true)
+                ) {
+                    q.confidenceNote
+                } else {
+                    listOf(q.confidenceNote, COMPACT_SCHEMA_FALLBACK_NOTE)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" | ")
+                }
+                q.copy(confidenceNote = updatedNote)
+            }
+            return result.copy(
+                questions = annotatedQuestions,
+                usedCompactFallbackSchema = true,
+            )
         }
 
         private fun prependWarningCalloutToBlocks(

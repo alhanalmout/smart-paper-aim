@@ -3,9 +3,12 @@ package com.example.pipeline
 import android.graphics.Bitmap
 import com.example.ai.PaperSolutionResult
 import com.example.ai.QuestionExtractionArtifacts
+import com.example.ai.SolverFailureCategory
+import com.example.ai.SolverFailureException
 import com.example.ai.VisualUnderstandingResult
 import com.example.data.PreferredLanguage
 import com.example.data.SolvedQuestion
+import com.example.diagnostics.DiagnosticsHelper
 import com.example.orchestrator.AutonomousDecisionEngine
 import com.example.orchestrator.ConsolidatedVerificationStatus
 import com.example.orchestrator.OrchestrationResult
@@ -23,6 +26,7 @@ import com.example.verification.VerificationContext
 import com.example.verification.VerificationCoordinator
 import com.example.verification.VerificationPolicy
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
@@ -89,6 +93,35 @@ class SmartPaperPipelineCoordinator(
                 preferredLanguage = preferredLanguage,
                 onProgress = onProgress,
             )
+        } catch (e: TimeoutCancellationException) {
+            appendTerminalIfAbsent(
+                stageRecords,
+                PipelineStageRecord(
+                    stage = PipelineStage.INITIAL_EXTRACTION,
+                    status = PipelineStageStatus.FAILED,
+                    durationMs = elapsedMs(extractStart),
+                    reason = SolverFailureCategory.TIMEOUT.safeKey,
+                )
+            )
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                PipelineTrace(
+                    traceId = traceId,
+                    stages = stageRecords.toList(),
+                    failedStage = PipelineStage.INITIAL_EXTRACTION,
+                    failureReasonSafe = SolverFailureCategory.TIMEOUT.safeKey,
+                    finalModelUsed = "none",
+                    geminiCallCount = geminiCallCount,
+                    totalDurationMs = elapsedMs(startedNs),
+                )
+            )
+            return Result.failure(
+                SolverFailureException(
+                    category = SolverFailureCategory.TIMEOUT,
+                    message = "Solving timed out. Check your connection and try again.",
+                    cause = e,
+                )
+            )
         } catch (e: CancellationException) {
             appendTerminalIfAbsent(
                 stageRecords,
@@ -106,6 +139,7 @@ class SmartPaperPipelineCoordinator(
                     stages = stageRecords.toList(),
                     failedStage = PipelineStage.INITIAL_EXTRACTION,
                     failureReasonSafe = "cancelled",
+                    finalModelUsed = "none",
                     geminiCallCount = geminiCallCount,
                     totalDurationMs = elapsedMs(startedNs),
                 )
@@ -114,14 +148,39 @@ class SmartPaperPipelineCoordinator(
         }
 
         val initialSolution = solveResult.getOrElse { error ->
-            val errName = error.javaClass.simpleName
+            if (error is CancellationException && error !is TimeoutCancellationException) {
+                appendTerminalIfAbsent(
+                    stageRecords,
+                    PipelineStageRecord(
+                        stage = PipelineStage.INITIAL_EXTRACTION,
+                        status = PipelineStageStatus.CANCELLED,
+                        durationMs = elapsedMs(extractStart),
+                        reason = "cancelled",
+                    )
+                )
+                emitTerminalTraceSafe(
+                    onTerminalTrace,
+                    PipelineTrace(
+                        traceId = traceId,
+                        stages = stageRecords.toList(),
+                        failedStage = PipelineStage.INITIAL_EXTRACTION,
+                        failureReasonSafe = "cancelled",
+                        finalModelUsed = "none",
+                        geminiCallCount = geminiCallCount,
+                        totalDurationMs = elapsedMs(startedNs),
+                    )
+                )
+                throw error
+            }
+            val safeErrorCode = extractSafeFailureCode(error)
+            val initFailovers = if (error is SolverFailureException && error.failoverAttempted) 1 else 0
             appendTerminalIfAbsent(
                 stageRecords,
                 PipelineStageRecord(
                     stage = PipelineStage.INITIAL_EXTRACTION,
                     status = PipelineStageStatus.FAILED,
                     durationMs = elapsedMs(extractStart),
-                    reason = errName,
+                    reason = if (initFailovers > 0) "$safeErrorCode;modelFailover=$initFailovers" else safeErrorCode,
                 )
             )
             emitTerminalTraceSafe(
@@ -129,14 +188,19 @@ class SmartPaperPipelineCoordinator(
                 PipelineTrace(
                     traceId = traceId,
                     stages = stageRecords.toList(),
+                    modelFailoverCount = initFailovers,
+                    finalModelUsed = "none",
                     failedStage = PipelineStage.INITIAL_EXTRACTION,
-                    failureReasonSafe = errName,
+                    failureReasonSafe = safeErrorCode,
                     geminiCallCount = geminiCallCount,
                     totalDurationMs = elapsedMs(startedNs),
                 )
             )
             return Result.failure(error)
         }
+
+        val initialFailoverCount = if (initialSolution.usedModelFailover) 1 else 0
+        val sanitizedInitialModel = DiagnosticsHelper.sanitizeModelName(initialSolution.modelUsed)
 
         stageRecords.add(
             PipelineStageRecord(
@@ -159,7 +223,8 @@ class SmartPaperPipelineCoordinator(
                 stage = PipelineStage.INITIAL_EXTRACTION,
                 status = PipelineStageStatus.EXECUTED,
                 durationMs = elapsedMs(extractStart),
-                reason = "Model=${initialSolution.modelUsed}; questions=${initialSolution.questions.size}",
+                reason = "Model=$sanitizedInitialModel;failover=${initialSolution.usedModelFailover};questions=${initialSolution.questions.size}" +
+                    if (initialSolution.usedCompactFallbackSchema) ";compactFallback=true" else "",
             )
         )
 
@@ -172,6 +237,7 @@ class SmartPaperPipelineCoordinator(
                 startedNs = startedNs,
                 initialStages = stageRecords,
                 initialGeminiCallCount = geminiCallCount,
+                initialModelFailoverCount = initialFailoverCount,
                 onProgress = onProgress,
                 onTerminalTrace = onTerminalTrace,
             )
@@ -213,6 +279,7 @@ class SmartPaperPipelineCoordinator(
         startedNs: Long,
         initialStages: List<PipelineStageRecord>,
         initialGeminiCallCount: Int,
+        initialModelFailoverCount: Int = if (paperSolution.usedModelFailover) 1 else 0,
         onProgress: (String) -> Unit,
         onTerminalTrace: ((PipelineTrace) -> Unit)? = null,
     ): PaperPipelineResult {
@@ -226,11 +293,13 @@ class SmartPaperPipelineCoordinator(
         var correctionAttemptedCount = 0
         var correctionAppliedCount = 0
         var fallbackUsedCount = 0
+        var modelFailoverCount = initialModelFailoverCount
         var allIntegrityValid = true
         var parseCount = 0
         var geminiCallCount = initialGeminiCallCount
         var guidedPassExecuted = false
         var guidedPassTriggerReason = ""
+        var compactSchemaFallbackUsed = paperSolution.usedCompactFallbackSchema
         var failedStage: PipelineStage? = null
         var failureReasonSafe = ""
 
@@ -270,12 +339,15 @@ class SmartPaperPipelineCoordinator(
                 presentationProfileIds = presentationProfileIds.toList(),
                 presentationIntegrityAllValid = allIntegrityValid,
                 fallbackUsedCount = fallbackUsedCount,
+                modelFailoverCount = modelFailoverCount,
+                finalModelUsed = "none",
                 failedStage = stageForRecord,
                 failureReasonSafe = reasonSafe,
                 geminiCallCount = geminiCallCount,
                 parseCount = parseCount,
                 guidedPassExecuted = guidedPassExecuted,
                 guidedPassTriggerReason = guidedPassTriggerReason,
+                compactSchemaFallbackUsed = compactSchemaFallbackUsed,
                 totalDurationMs = elapsedMs(startedNs),
             )
         }
@@ -316,10 +388,17 @@ class SmartPaperPipelineCoordinator(
                     status = PipelineStageStatus.EXECUTED,
                     questionIndex = index,
                     durationMs = elapsedMs(vuStart),
-                    reason = if (visualResult != null) {
-                        "uncertainty=${visualResult.overallUncertainty.key}"
-                    } else {
-                        "no_visual_metadata"
+                    reason = buildString {
+                        append(
+                            if (visualResult != null) {
+                                "uncertainty=${visualResult.overallUncertainty.key}"
+                            } else {
+                                "no_visual_metadata"
+                            }
+                        )
+                        if (paperSolution.usedCompactFallbackSchema) {
+                            append(";compact_schema_fallback")
+                        }
                     },
                 )
             )
@@ -514,10 +593,14 @@ class SmartPaperPipelineCoordinator(
             } else if (maybeGuidedResult.isSuccess) {
                 val guidedPaper = maybeGuidedResult.getOrThrow()
                 geminiCallCount++
+                if (guidedPaper.usedModelFailover) {
+                    modelFailoverCount++
+                }
                 guidedPassExecuted = true
                 activePaperSolution = guidedPaper.copy(
                     imageQuality = guidedPaper.imageQuality ?: paperSolution.imageQuality,
                 )
+                compactSchemaFallbackUsed = activePaperSolution.usedCompactFallbackSchema
                 val pairs = guidedPaper.questions.mapIndexed { idx, q ->
                     q to guidedPaper.questionArtifacts.getOrNull(idx)
                 }
@@ -530,7 +613,7 @@ class SmartPaperPipelineCoordinator(
                         stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
                         status = PipelineStageStatus.EXECUTED,
                         durationMs = elapsedMs(guidedStart),
-                        reason = "model=${guidedPaper.modelUsed};triggers=${guidanceBundle.triggerSummary};questions=${guidedPaper.questions.size}",
+                        reason = "model=${DiagnosticsHelper.sanitizeModelName(guidedPaper.modelUsed)};failover=${guidedPaper.usedModelFailover};triggers=${guidanceBundle.triggerSummary};questions=${guidedPaper.questions.size}",
                     )
                 )
                 stageRecords.add(
@@ -538,21 +621,24 @@ class SmartPaperPipelineCoordinator(
                         stage = PipelineStage.SOLUTION_GENERATION,
                         status = PipelineStageStatus.EXECUTED,
                         durationMs = 0L,
-                        reason = "source=guided;model=${guidedPaper.modelUsed}",
+                        reason = "source=guided;model=${DiagnosticsHelper.sanitizeModelName(guidedPaper.modelUsed)}",
                     )
                 )
             } else {
                 val error = maybeGuidedResult.exceptionOrNull()
-                if (error is CancellationException) throw error
-                val errName = error?.javaClass?.simpleName ?: "GuidedGenerationError"
+                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                if (error is SolverFailureException && error.failoverAttempted) {
+                    modelFailoverCount++
+                }
+                val errCode = extractSafeFailureCode(error, defaultCode = "GuidedGenerationError")
                 failedStage = PipelineStage.GUIDED_SOLUTION_GENERATION
-                failureReasonSafe = errName
+                failureReasonSafe = errCode
                 stageRecords.add(
                     PipelineStageRecord(
                         stage = PipelineStage.GUIDED_SOLUTION_GENERATION,
                         status = PipelineStageStatus.FAILED,
                         durationMs = elapsedMs(guidedStart),
-                        reason = errName,
+                        reason = errCode,
                     )
                 )
                 // Preserve initial extracted draft honestly without claiming guided success
@@ -593,34 +679,121 @@ class SmartPaperPipelineCoordinator(
             } else {
                 entry.initialParsed
             }
+            val questionUsedCompactFallback = if (matchedGuided != null) {
+                activePaperSolution.usedCompactFallbackSchema
+            } else {
+                paperSolution.usedCompactFallbackSchema
+            }
+            if (questionUsedCompactFallback) {
+                compactSchemaFallbackUsed = true
+            }
+
+            // Deterministically re-orchestrate (0 Gemini calls) if Guided Generation changed
+            // recognized question content, blocks/code, or visual/verification artifacts.
+            val baseInitialQuestion = entry.artifacts?.preAnnotationQuestion ?: entry.rawQuestion
+            val baseGuidedQuestion = effectiveArtifacts?.preAnnotationQuestion ?: effectiveQuestion
+            val initialCodeSnippets = entry.initialParsed.blocks
+                .filterIsInstance<SolutionBlock.Code>()
+                .map { it.code }
+            val effectiveCodeSnippets = effectiveParsed.blocks
+                .filterIsInstance<SolutionBlock.Code>()
+                .map { it.code }
+            val shouldReOrchestrate = matchedGuided != null && (
+                baseGuidedQuestion.questionText != baseInitialQuestion.questionText ||
+                    baseGuidedQuestion.questionType != baseInitialQuestion.questionType ||
+                    baseGuidedQuestion.blocksJson != baseInitialQuestion.blocksJson ||
+                    effectiveCodeSnippets != initialCodeSnippets ||
+                    effectiveArtifacts?.visualExtractionRawJson != entry.artifacts?.visualExtractionRawJson ||
+                    effectiveArtifacts?.mathVerificationRawJson != entry.artifacts?.mathVerificationRawJson ||
+                    effectiveArtifacts?.programmingVerificationRawJson != entry.artifacts?.programmingVerificationRawJson ||
+                    effectiveVisual?.overallUncertainty != entry.visualResult?.overallUncertainty ||
+                    effectiveVisual?.elements != entry.visualResult?.elements ||
+                    effectiveVisual?.tables != entry.visualResult?.tables ||
+                    effectiveVisual?.canProceedWithReliableData != entry.visualResult?.canProceedWithReliableData
+                )
+
+            val effectiveProblemInput: ProblemInput
+            val effectiveOrchestration: OrchestrationResult
+            if (shouldReOrchestrate) {
+                val reOrchStart = System.nanoTime()
+                activeQuestionIndex = index
+                activeStage = PipelineStage.AUTONOMOUS_ORCHESTRATION
+                activeStageStartNs = reOrchStart
+                val updatedInput = ProblemInput(
+                    questionNumber = effectiveQuestion.number.ifBlank { entry.problemInput.questionNumber },
+                    problemText = baseGuidedQuestion.questionText,
+                    subjectHint = activePaperSolution.subject,
+                    questionTypeHint = baseGuidedQuestion.questionType,
+                    sourceQuestion = baseGuidedQuestion,
+                    visualResult = effectiveVisual,
+                    imageQuality = activePaperSolution.imageQuality ?: entry.problemInput.imageQuality,
+                    mathVerificationRawJson = effectiveArtifacts?.mathVerificationRawJson.orEmpty(),
+                    programmingVerificationRawJson = effectiveArtifacts?.programmingVerificationRawJson.orEmpty(),
+                    extraTables = effectiveVisual?.tables.orEmpty(),
+                    codeSnippets = effectiveCodeSnippets,
+                )
+                val updatedOrchestration = orchestrator.orchestrate(updatedInput)
+                val reOrchMs = elapsedMs(reOrchStart)
+                if (index in primaryDomains.indices) {
+                    primaryDomains[index] = updatedOrchestration.understanding.primaryDomain.key
+                }
+                updatedOrchestration.domainIntelligence?.engineResults?.forEach { eng ->
+                    domainEnginesUsed.add(eng.engineId)
+                }
+                updatedOrchestration.toolProvenance.forEach { prov ->
+                    toolIdsUsed.add(prov.toolId)
+                }
+                updatedOrchestration.capabilityResults.values.forEach { capRes ->
+                    capRes.toolStatuses.forEach { (toolId, status) ->
+                        toolIdsUsed.add(toolId)
+                        toolStatuses[toolId] = status.key
+                    }
+                }
+                stageRecords.add(
+                    PipelineStageRecord(
+                        stage = PipelineStage.AUTONOMOUS_ORCHESTRATION,
+                        status = PipelineStageStatus.EXECUTED,
+                        questionIndex = index,
+                        durationMs = reOrchMs,
+                        reason = "reorchestrated_after_guided;domain=${updatedOrchestration.understanding.primaryDomain.key};intent=${updatedOrchestration.understanding.taskIntent.key}",
+                    )
+                )
+                effectiveProblemInput = updatedInput
+                effectiveOrchestration = updatedOrchestration
+            } else {
+                effectiveProblemInput = entry.problemInput
+                effectiveOrchestration = entry.orchestrationResult
+            }
 
             val verStart = System.nanoTime()
             activeQuestionIndex = index
             activeStage = PipelineStage.UNIVERSAL_VERIFICATION
             activeStageStartNs = verStart
             val candidateBaseQuestion = effectiveArtifacts?.preAnnotationQuestion ?: effectiveQuestion
+            val questionMetadata = buildMap {
+                put("questionType", candidateBaseQuestion.questionType)
+                put("subject", activePaperSolution.subject)
+                put("solutionSource", if (matchedGuided != null) "guided" else "initial_extraction")
+                if (questionUsedCompactFallback) {
+                    put("compactSchemaFallback", "true")
+                }
+            }
             val candidateSolution = CandidateSolution(
                 questionText = candidateBaseQuestion.questionText,
                 steps = candidateBaseQuestion.steps,
                 finalAnswer = candidateBaseQuestion.finalAnswer,
-                methodologyUsed = entry.orchestrationResult.analysis.applicableMethods.firstOrNull()?.methodName.orEmpty(),
+                methodologyUsed = effectiveOrchestration.analysis.applicableMethods.firstOrNull()?.methodName.orEmpty(),
                 sourceQuestion = candidateBaseQuestion,
-                codeSnippets = effectiveParsed.blocks
-                    .filterIsInstance<SolutionBlock.Code>()
-                    .map { it.code },
+                codeSnippets = effectiveCodeSnippets,
                 tables = effectiveVisual?.tables.orEmpty(),
-                metadata = buildMap {
-                    put("questionType", candidateBaseQuestion.questionType)
-                    put("subject", activePaperSolution.subject)
-                    put("solutionSource", if (matchedGuided != null) "guided" else "initial_extraction")
-                },
+                metadata = questionMetadata,
             )
 
             val verificationContext = VerificationContext(
-                problemInput = entry.problemInput,
-                understanding = entry.orchestrationResult.understanding,
-                domainIntelligence = entry.orchestrationResult.domainIntelligence
-                    ?: entry.orchestrationResult.analysis.domainIntelligence,
+                problemInput = effectiveProblemInput,
+                understanding = effectiveOrchestration.understanding,
+                domainIntelligence = effectiveOrchestration.domainIntelligence
+                    ?: effectiveOrchestration.analysis.domainIntelligence,
                 solution = candidateSolution,
                 policy = verificationPolicy,
                 toolRegistry = toolRegistry,
@@ -630,6 +803,7 @@ class SmartPaperPipelineCoordinator(
                 mathVerificationJson = parseOptionalJsonObject(effectiveArtifacts?.mathVerificationRawJson),
                 programmingVerificationJson = parseOptionalJsonObject(effectiveArtifacts?.programmingVerificationRawJson),
                 visualExtractionJson = parseOptionalJsonObject(effectiveArtifacts?.visualExtractionRawJson),
+                metadata = if (questionUsedCompactFallback) mapOf("compactSchemaFallback" to "true") else emptyMap(),
             )
 
             val correctionHistory = verificationCoordinator.verifyAndCorrect(verificationContext)
@@ -695,13 +869,13 @@ class SmartPaperPipelineCoordinator(
             }
 
             val enrichedQuestion = updatedBeforeMetadata.copy(
-                academicDomain = entry.orchestrationResult.understanding.primaryDomain.key,
-                taskIntent = entry.orchestrationResult.understanding.taskIntent.key,
+                academicDomain = effectiveOrchestration.understanding.primaryDomain.key,
+                taskIntent = effectiveOrchestration.understanding.taskIntent.key,
                 verificationStatus = finalReport.overallStatus.key,
                 verificationSummaryJson = PipelineMetadataSerializer.encodeVerificationSummary(finalReport),
                 correctionSummaryJson = PipelineMetadataSerializer.encodeCorrectionSummary(correctionHistory),
                 visualUncertaintyLevel = effectiveVisual?.overallUncertainty?.key
-                    ?: entry.orchestrationResult.understanding.visualUncertainty.key,
+                    ?: effectiveOrchestration.understanding.visualUncertainty.key,
                 hasUnverifiedScope = finalReport.unverifiedScope.isNotEmpty() ||
                     !finalReport.canClaimIndependentlyVerified ||
                     finalReport.overallStatus != ConsolidatedVerificationStatus.VERIFIED,
@@ -716,10 +890,10 @@ class SmartPaperPipelineCoordinator(
             val presentationContext = PresentationContext(
                 question = enrichedQuestion,
                 parsedSolution = finalParsed,
-                academicDomainHint = entry.orchestrationResult.understanding.primaryDomain,
-                taskIntent = entry.orchestrationResult.understanding.taskIntent,
-                domainIntelligence = entry.orchestrationResult.domainIntelligence,
-                reasoningArtifact = entry.orchestrationResult.reasoningArtifact,
+                academicDomainHint = effectiveOrchestration.understanding.primaryDomain,
+                taskIntent = effectiveOrchestration.understanding.taskIntent,
+                domainIntelligence = effectiveOrchestration.domainIntelligence,
+                reasoningArtifact = effectiveOrchestration.reasoningArtifact,
                 verificationReport = finalReport,
                 correctionHistory = correctionHistory,
                 visualResult = effectiveVisual,
@@ -752,7 +926,7 @@ class SmartPaperPipelineCoordinator(
                     questionIndex = index,
                     question = finalQuestionWithProfile,
                     parsedSolution = finalParsed,
-                    orchestrationResult = entry.orchestrationResult,
+                    orchestrationResult = effectiveOrchestration,
                     verificationReport = finalReport,
                     correctionHistory = correctionHistory,
                     presentationPlan = presentationPlan,
@@ -774,6 +948,7 @@ class SmartPaperPipelineCoordinator(
             )
         )
 
+        val finalWinningModel = DiagnosticsHelper.sanitizeModelName(activePaperSolution.modelUsed)
         val trace = PipelineTrace(
             traceId = traceId,
             stages = stageRecords,
@@ -787,12 +962,15 @@ class SmartPaperPipelineCoordinator(
             presentationProfileIds = presentationProfileIds,
             presentationIntegrityAllValid = allIntegrityValid,
             fallbackUsedCount = fallbackUsedCount,
+            modelFailoverCount = modelFailoverCount,
+            finalModelUsed = finalWinningModel,
             failedStage = failedStage,
             failureReasonSafe = failureReasonSafe,
             geminiCallCount = geminiCallCount,
             parseCount = parseCount,
             guidedPassExecuted = guidedPassExecuted,
             guidedPassTriggerReason = guidedPassTriggerReason,
+            compactSchemaFallbackUsed = compactSchemaFallbackUsed,
             totalDurationMs = elapsedMs(startedNs),
         )
 
@@ -801,6 +979,12 @@ class SmartPaperPipelineCoordinator(
             questionResults = questionResults,
             trace = trace,
         )
+        } catch (e: TimeoutCancellationException) {
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                buildPartialTerminalTrace(PipelineStageStatus.FAILED, SolverFailureCategory.TIMEOUT.safeKey)
+            )
+            throw e
         } catch (e: CancellationException) {
             emitTerminalTraceSafe(
                 onTerminalTrace,
@@ -810,10 +994,39 @@ class SmartPaperPipelineCoordinator(
         } catch (e: Exception) {
             emitTerminalTraceSafe(
                 onTerminalTrace,
-                buildPartialTerminalTrace(PipelineStageStatus.FAILED, e.javaClass.simpleName)
+                buildPartialTerminalTrace(PipelineStageStatus.FAILED, extractSafeFailureCode(e))
             )
             throw e
         }
+    }
+
+    private fun extractSafeFailureCode(
+        error: Throwable?,
+        defaultCode: String = "unexpected_error",
+    ): String {
+        if (error == null) return defaultCode
+        if (error is SolverFailureException) return error.category.safeKey
+        val simpleName = error.javaClass.simpleName
+        if (simpleName.isNotBlank() &&
+            simpleName != "IllegalStateException" &&
+            simpleName != "Exception" &&
+            simpleName != "RuntimeException"
+        ) {
+            return simpleName
+        }
+        val cause = error.cause
+        if (cause != null && cause !== error) {
+            if (cause is SolverFailureException) return cause.category.safeKey
+            val causeName = cause.javaClass.simpleName
+            if (causeName.isNotBlank() &&
+                causeName != "IllegalStateException" &&
+                causeName != "Exception" &&
+                causeName != "RuntimeException"
+            ) {
+                return causeName
+            }
+        }
+        return if (simpleName == "IllegalStateException") "IllegalStateException" else defaultCode
     }
 
     private fun appendTerminalIfAbsent(

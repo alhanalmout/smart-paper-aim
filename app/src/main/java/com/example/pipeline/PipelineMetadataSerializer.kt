@@ -21,13 +21,16 @@ object PipelineMetadataSerializer {
     private const val MAX_SUMMARY_JSON_BYTES = 700
 
     fun encodeVerificationSummary(report: VerificationReport): String {
+        val compactFallback = report.evidenceList.any { it.evidenceId == "ev_visual_compact_fallback" } ||
+            report.limitations.any { it.contains("compact", ignoreCase = true) && it.contains("schema", ignoreCase = true) }
         val obj = JSONObject().apply {
             put("status", report.overallStatus.key)
-            put("independent", report.canClaimIndependentlyVerified)
+            put("independent", report.canClaimIndependentlyVerified && !compactFallback)
             put("visualVerified", report.isVisualAccuracyIndependentlyVerified)
             put("invalidCount", report.invalidFindings.size)
             put("missingCount", report.missingDataFindings.size)
             put("unverifiedCount", report.unverifiedScope.size)
+            if (compactFallback) put("compactFallback", true)
             put("reason", report.statusReason.take(180))
             if (report.invalidFindings.isNotEmpty()) {
                 put("firstInvalid", report.invalidFindings.first().take(140))
@@ -40,10 +43,11 @@ object PipelineMetadataSerializer {
         if (raw.toByteArray(Charsets.UTF_8).size <= MAX_SUMMARY_JSON_BYTES) return raw
         return JSONObject().apply {
             put("status", report.overallStatus.key)
-            put("independent", report.canClaimIndependentlyVerified)
+            put("independent", report.canClaimIndependentlyVerified && !compactFallback)
             put("visualVerified", report.isVisualAccuracyIndependentlyVerified)
             put("invalidCount", report.invalidFindings.size)
             put("missingCount", report.missingDataFindings.size)
+            if (compactFallback) put("compactFallback", true)
         }.toString()
     }
 
@@ -84,14 +88,23 @@ object PipelineMetadataSerializer {
         val independent = jsonObj?.optBoolean("independent", false) ?: false
         val visualVerified = jsonObj?.optBoolean("visualVerified", false) ?: false
         val reason = jsonObj?.optString("reason").orEmpty()
+        val compactFallback = jsonObj?.optBoolean("compactFallback", false) ?: false
         val firstInvalid = jsonObj?.optString("firstInvalid").orEmpty()
         val firstMissing = jsonObj?.optString("firstMissing").orEmpty()
+        val compactFallbackLimitation =
+            "Compact compatibility schema fallback was used; structured blocks, visual extraction, and domain verification payloads were omitted."
 
         val corrObj = question.correctionSummaryJson
             .takeIf { it.isNotBlank() }
             ?.let { runCatching { JSONObject(it) }.getOrNull() }
 
-        val label = when (status) {
+        val effectiveStatus = if (status == ConsolidatedVerificationStatus.VERIFIED && (!independent || compactFallback)) {
+            ConsolidatedVerificationStatus.UNVERIFIED
+        } else {
+            status
+        }
+
+        val label = when (effectiveStatus) {
             ConsolidatedVerificationStatus.VERIFIED ->
                 if (independent) "Verified (Saved)" else "Unverified"
             ConsolidatedVerificationStatus.PARTIALLY_VERIFIED -> "Partially Verified (Saved)"
@@ -108,22 +121,22 @@ object PipelineMetadataSerializer {
         )
 
         return PresentationVerificationSummary(
-            overallStatus = if (status == ConsolidatedVerificationStatus.VERIFIED && !independent) {
-                ConsolidatedVerificationStatus.UNVERIFIED
-            } else {
-                status
-            },
-            canClaimIndependentlyVerified = independent && status == ConsolidatedVerificationStatus.VERIFIED,
+            overallStatus = effectiveStatus,
+            canClaimIndependentlyVerified = independent && !compactFallback && effectiveStatus == ConsolidatedVerificationStatus.VERIFIED,
             isVisualAccuracyIndependentlyVerified = visualVerified,
             statusLabel = label,
-            statusExplanation = reason.ifBlank { "Restored from saved verification metadata." },
+            statusExplanation = reason.ifBlank {
+                if (compactFallback) compactFallbackLimitation else "Restored from saved verification metadata."
+            },
             invalidFindings = listOfNotNull(firstInvalid.takeIf { it.isNotBlank() }),
             missingDataFindings = listOfNotNull(firstMissing.takeIf { it.isNotBlank() }),
+            limitations = if (compactFallback) listOf(compactFallbackLimitation) else emptyList(),
             hasSevereVisualUncertainty = severeVisual,
             correctionWasApplied = corrObj?.optBoolean("wasCorrected", false) ?: false,
             correctionAttemptCount = corrObj?.optInt("attempted", 0) ?: 0,
             correctionBudgetExhausted = corrObj?.optBoolean("budgetExhausted", false) ?: false,
             correctionStoppedReason = corrObj?.optString("stoppedReason").orEmpty(),
+            compactSchemaFallbackUsed = compactFallback,
         )
     }
 

@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -49,16 +48,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.solution.BlockDirection
 import com.example.ui.solution.CalloutVariant
+import com.example.ui.solution.MathExpressionParser
 import com.example.ui.solution.SolutionBlock
 import com.example.ui.theme.ArabicFontFamily
 import com.example.ui.theme.BodyFontFamily
 import com.example.ui.theme.MonoFontFamily
-import com.hrm.latex.parser.LatexParser
-import com.hrm.latex.renderer.Latex
-import com.hrm.latex.renderer.model.LatexConfig
-import com.hrm.latex.renderer.model.LatexTheme
 
-private val INLINE_SPAN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`|\\$[^$]+\\$)")
+private val INLINE_SPAN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`)")
 
 internal fun BlockDirection.toLayoutDirection(): LayoutDirection =
     if (this == BlockDirection.RTL) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -99,17 +95,6 @@ internal fun formatInlineMarkdown(
                 append(token.substring(1, token.length - 1))
                 pop()
             }
-            token.startsWith("$") && token.endsWith("$") && token.length > 2 -> {
-                pushStyle(
-                    SpanStyle(
-                        fontFamily = MonoFontFamily,
-                        fontStyle = FontStyle.Italic,
-                        color = codeColor,
-                    )
-                )
-                append(token.substring(1, token.length - 1))
-                pop()
-            }
             else -> append(token)
         }
         cursor = match.range.last + 1
@@ -136,10 +121,12 @@ fun HeadingBlockView(
                 .padding(top = if (block.level == 1) 8.dp else 4.dp, bottom = 2.dp)
                 .testTag("solution_block_heading")
         ) {
-            Text(
+            SafeMathText(
                 text = block.text,
                 style = style.copy(fontFamily = block.direction.textFontFamily()),
                 color = MaterialTheme.colorScheme.onSurface,
+                direction = block.direction,
+                enableMarkdown = true,
             )
             if (block.level == 1) {
                 Spacer(Modifier.height(4.dp))
@@ -156,23 +143,23 @@ fun ParagraphBlockView(
 ) {
     val codeBg = MaterialTheme.colorScheme.surfaceVariant
     val codeColor = MaterialTheme.colorScheme.primary
-    val formatted = remember(block.text, codeBg, codeColor) {
-        formatInlineMarkdown(block.text, codeBg, codeColor)
-    }
     CompositionLocalProvider(LocalLayoutDirection provides block.direction.toLayoutDirection()) {
-        SelectionContainer {
-            Text(
-                text = formatted,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = block.direction.textFontFamily(),
-                    lineHeight = 22.sp,
-                ),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = modifier
-                    .fillMaxWidth()
-                    .testTag("solution_block_paragraph")
-            )
-        }
+        SafeMathText(
+            text = block.text,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = block.direction.textFontFamily(),
+                lineHeight = 22.sp,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            direction = block.direction,
+            enableMarkdown = true,
+            codeBackground = codeBg,
+            codeColor = codeColor,
+            selectable = true,
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("solution_block_paragraph"),
+        )
     }
 }
 
@@ -193,16 +180,15 @@ fun ListBlockView(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (block.title.isNotBlank()) {
-                Text(
+                SafeMathText(
                     text = block.title,
                     style = MaterialTheme.typography.labelLarge.copy(fontFamily = fontFamily),
                     color = MaterialTheme.colorScheme.onSurface,
+                    direction = block.direction,
+                    enableMarkdown = true,
                 )
             }
             block.items.forEachIndexed { idx, item ->
-                val formatted = remember(item, codeBg, codeColor) {
-                    formatInlineMarkdown(item, codeBg, codeColor)
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -229,16 +215,20 @@ fun ListBlockView(
                                 .background(MaterialTheme.colorScheme.primary)
                         )
                     }
-                    SelectionContainer(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = formatted,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontFamily = fontFamily,
-                                lineHeight = 22.sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    SafeMathText(
+                        text = item,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = fontFamily,
+                            lineHeight = 22.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        direction = block.direction,
+                        enableMarkdown = true,
+                        codeBackground = codeBg,
+                        codeColor = codeColor,
+                        selectable = true,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -278,9 +268,6 @@ fun CalloutBlockView(
     }
 
     val codeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f)
-    val formatted = remember(block.text, codeBg, accent) {
-        formatInlineMarkdown(block.text, codeBg, accent)
-    }
 
     CompositionLocalProvider(LocalLayoutDirection provides block.direction.toLayoutDirection()) {
         Row(
@@ -311,24 +298,29 @@ fun CalloutBlockView(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 if (block.title.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = block.title,
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontFamily = block.direction.textFontFamily(),
                         ),
                         color = content,
+                        direction = block.direction,
+                        enableMarkdown = true,
                     )
                 }
-                SelectionContainer {
-                    Text(
-                        text = formatted,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = block.direction.textFontFamily(),
-                            lineHeight = 20.sp,
-                        ),
-                        color = content,
-                    )
-                }
+                SafeMathText(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = block.direction.textFontFamily(),
+                        lineHeight = 20.sp,
+                    ),
+                    color = content,
+                    direction = block.direction,
+                    enableMarkdown = true,
+                    codeBackground = codeBg,
+                    codeColor = accent,
+                    selectable = true,
+                )
             }
         }
     }
@@ -341,21 +333,6 @@ fun FormulaBlockView(
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val isParseSafe = remember(block.latex) {
-        try {
-            LatexParser().parse(block.latex)
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
-    val latexConfig = remember(colorScheme, block.displayMode) {
-        LatexConfig(
-            fontSize = if (block.displayMode) 17.sp else 15.sp,
-            theme = LatexTheme.material3(colorScheme),
-            enableLayoutCache = true,
-        )
-    }
 
     // Formulas are always rendered LTR so fractions, roots, integrals, and matrices stay accurate.
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -395,30 +372,15 @@ fun FormulaBlockView(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(end = 8.dp)
-                        .testTag("formula_scroll_container"),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    if (isParseSafe) {
-                        Latex(
-                            latex = block.latex,
-                            config = latexConfig,
-                        )
-                    } else {
-                        SelectionContainer {
-                            Text(
-                                text = block.latex,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
-                                color = colorScheme.onSurface,
-                                modifier = Modifier.testTag("formula_fallback_text")
-                            )
-                        }
-                    }
-                }
+                SafeDisplayFormula(
+                    latex = block.latex,
+                    rawOriginal = block.latex,
+                    color = colorScheme.onSurface,
+                    fontSize = if (block.displayMode) 17.sp else 15.sp,
+                    fallbackStyle = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(end = 8.dp),
+                    testTagPrefix = "formula",
+                )
             }
         }
     }
@@ -448,10 +410,12 @@ fun SubstitutionBlockView(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (block.title.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = block.title,
                         style = MaterialTheme.typography.titleSmall.copy(fontFamily = textFont),
                         color = colorScheme.onSurface,
+                        direction = block.direction,
+                        enableMarkdown = true,
                     )
                 }
 
@@ -494,16 +458,17 @@ fun SubstitutionBlockView(
                                 color = colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
                             )
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                SelectionContainer {
-                                    Text(
-                                        text = resultWithUnit,
-                                        style = MaterialTheme.typography.titleSmall.copy(
-                                            fontFamily = MonoFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = colorScheme.onSecondaryContainer,
-                                    )
-                                }
+                                SafeMathText(
+                                    text = resultWithUnit,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = colorScheme.onSecondaryContainer,
+                                    direction = BlockDirection.LTR,
+                                    enableMarkdown = false,
+                                    selectable = true,
+                                )
                             }
                         }
                         IconButton(
@@ -520,10 +485,12 @@ fun SubstitutionBlockView(
                     }
                 }
                 if (block.note.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = block.note,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = textFont),
                         color = colorScheme.onSurfaceVariant,
+                        direction = block.direction,
+                        enableMarkdown = true,
                     )
                 }
             }
@@ -537,6 +504,9 @@ private fun SubstitutionStepRow(
     value: String,
     accent: androidx.compose.ui.graphics.Color,
 ) {
+    val renderAsWholeFormula = remember(value) {
+        MathExpressionParser.shouldRenderWholeStructuredFormula(value)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
             text = stepLabel,
@@ -544,16 +514,28 @@ private fun SubstitutionStepRow(
             color = accent,
         )
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-            ) {
-                SelectionContainer {
-                    Text(
+            if (renderAsWholeFormula) {
+                SafeDisplayFormula(
+                    latex = value,
+                    rawOriginal = value,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 15.sp,
+                    fallbackStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
+                    testTagPrefix = "substitution_formula",
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    SafeMathText(
                         text = value,
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
                         color = MaterialTheme.colorScheme.onSurface,
+                        direction = BlockDirection.LTR,
+                        enableMarkdown = false,
+                        selectable = true,
                     )
                 }
             }
@@ -580,24 +562,27 @@ fun FallbackBlockView(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if (block.title.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = block.title,
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontFamily = block.direction.textFontFamily(),
                         ),
                         color = colorScheme.onSurface,
+                        direction = block.direction,
+                        enableMarkdown = true,
                     )
                 }
-                SelectionContainer {
-                    Text(
-                        text = block.text,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = block.direction.textFontFamily(),
-                            lineHeight = 20.sp,
-                        ),
-                        color = colorScheme.onSurface,
-                    )
-                }
+                SafeMathText(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = block.direction.textFontFamily(),
+                        lineHeight = 20.sp,
+                    ),
+                    color = colorScheme.onSurface,
+                    direction = block.direction,
+                    enableMarkdown = true,
+                    selectable = true,
+                )
             }
         }
     }

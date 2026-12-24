@@ -995,7 +995,13 @@ object CrossStepConsistencyLayer {
  */
 object VisualReliabilityLayer {
 
+    internal const val COMPACT_FALLBACK_LIMITATION =
+        "Compact compatibility schema fallback was used; structured blocks, visual extraction, and domain verification payloads were omitted."
+
     fun verify(context: VerificationContext): Pair<LayerVerificationOutcome, Boolean> {
+        val usedCompactFallback = context.metadata["compactSchemaFallback"] == "true" ||
+            context.solution.metadata["compactSchemaFallback"] == "true"
+
         val visual = context.visualResult
             ?: if (context.visualExtractionJson != null || context.solution.tables.isNotEmpty() || context.imageQuality != null) {
                 VisualUnderstandingValidator.validateQuestion(
@@ -1005,7 +1011,7 @@ object VisualReliabilityLayer {
                 )
             } else null
 
-        if (visual == null) {
+        if (visual == null && !usedCompactFallback) {
             return LayerVerificationOutcome(
                 layer = VerificationLayer.VISUAL_RELIABILITY,
                 status = ConsolidatedVerificationStatus.NOT_APPLICABLE,
@@ -1020,88 +1026,120 @@ object VisualReliabilityLayer {
             "Internal structural consistency between visual extraction and solution blocks does NOT prove pixel-level image accuracy."
         )
 
-        val hasMissingCells = visual.tables.any { it.unreadableCellsPresent || it.unreadableCoordinates.isNotEmpty() || it.hasCroppedBorder || it.emptyCellCount > 0 }
-        val isSevereUncertainty = visual.overallUncertainty.severity >= VisualUncertaintyLevel.AMBIGUOUS_CONFLICTING.severity ||
-            !visual.canProceedWithReliableData
-
-        if (isSevereUncertainty) {
-            val detail = "Visual extraction reliability compromised (${visual.overallUncertainty.key}): ${visual.uncertaintyWarnings.joinToString("; ").ifBlank { visual.summaryMessage }}"
-            issues.add(detail)
+        if (usedCompactFallback) {
+            issues.add(COMPACT_FALLBACK_LIMITATION)
+            limitations.add(COMPACT_FALLBACK_LIMITATION)
             evidence.add(
                 VerificationEvidence(
-                    evidenceId = "ev_visual_unreliable",
+                    evidenceId = "ev_visual_compact_fallback",
                     layer = VerificationLayer.VISUAL_RELIABILITY,
-                    targetId = "visual_extraction",
-                    whatWasChecked = "Phase 3 visual certainty and readability",
-                    verificationMethod = "VisualUnderstandingValidator",
-                    actualResult = visual.overallUncertainty.key,
-                    supportingDetail = detail,
-                    provenance = "VisualUnderstandingValidator",
-                    limitations = limitations,
+                    targetId = "schema_provenance",
+                    whatWasChecked = "Structured visual extraction provenance",
+                    verificationMethod = "schema_fallback_provenance",
+                    actualResult = "compact_schema_fallback",
+                    supportingDetail = COMPACT_FALLBACK_LIMITATION,
+                    provenance = "GeminiPaperSolver",
+                    limitations = listOf(COMPACT_FALLBACK_LIMITATION),
                     reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
-                    status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
-                    severity = VerificationSeverity.CRITICAL,
-                )
-            )
-        } else if (hasMissingCells) {
-            val detail = "Table contains missing, empty, cropped, or [UNREADABLE] cells; completeness cannot be verified."
-            issues.add(detail)
-            evidence.add(
-                VerificationEvidence(
-                    evidenceId = "ev_visual_table_incomplete",
-                    layer = VerificationLayer.VISUAL_RELIABILITY,
-                    targetId = "table_cells",
-                    whatWasChecked = "Extracted table cell completeness",
-                    verificationMethod = "VisualUnderstandingValidator",
-                    actualResult = "Incomplete/uncertain cells detected",
-                    supportingDetail = detail,
-                    provenance = "VisualUnderstandingValidator",
-                    limitations = limitations,
-                    reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
-                    status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
-                    severity = VerificationSeverity.CRITICAL,
-                )
-            )
-        } else if (visual.status == VisualValidationStatus.REQUIRES_CORRECTION) {
-            val detail = "Visual structural consistency check flagged issues: ${visual.structuralIssues.joinToString("; ")}"
-            issues.add(detail)
-            evidence.add(
-                VerificationEvidence(
-                    evidenceId = "ev_visual_structural_mismatch",
-                    layer = VerificationLayer.VISUAL_RELIABILITY,
-                    targetId = "visual_structure",
-                    whatWasChecked = "Structural consistency between visual extraction and solution blocks",
-                    verificationMethod = "VisualUnderstandingValidator",
-                    actualResult = visual.status.name,
-                    supportingDetail = detail,
-                    provenance = "VisualUnderstandingValidator",
-                    limitations = limitations,
-                    reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
-                    status = ConsolidatedVerificationStatus.INVALID,
+                    status = ConsolidatedVerificationStatus.UNVERIFIED,
                     severity = VerificationSeverity.WARNING,
                 )
             )
-        } else {
-            val uncertain = visual.overallUncertainty.severity > 0 || context.policy.blockVerificationOnVisualUncertainty
-            evidence.add(
-                VerificationEvidence(
-                    evidenceId = "ev_visual_structural_only",
-                    layer = VerificationLayer.VISUAL_RELIABILITY,
-                    targetId = "visual_structure",
-                    whatWasChecked = "Visual/table structural consistency only",
-                    verificationMethod = "VisualUnderstandingValidator",
-                    actualResult = "${visual.status.name} (imageAccuracyIndependentlyVerified=false)",
-                    supportingDetail = "Structural consistency passed, but original image accuracy is NOT independently verified.",
-                    provenance = "VisualUnderstandingValidator",
-                    limitations = limitations,
-                    reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
-                    status = if (uncertain && visual.overallUncertainty.severity > 0) {
-                        ConsolidatedVerificationStatus.PARTIALLY_VERIFIED
-                    } else {
-                        ConsolidatedVerificationStatus.UNVERIFIED
-                    },
+        }
+
+        if (visual != null) {
+            val hasMissingCells = visual.tables.any { it.unreadableCellsPresent || it.unreadableCoordinates.isNotEmpty() || it.hasCroppedBorder || it.emptyCellCount > 0 }
+            val isSevereUncertainty = visual.overallUncertainty.severity >= VisualUncertaintyLevel.AMBIGUOUS_CONFLICTING.severity ||
+                !visual.canProceedWithReliableData
+
+            if (isSevereUncertainty) {
+                val detail = "Visual extraction reliability compromised (${visual.overallUncertainty.key}): ${visual.uncertaintyWarnings.joinToString("; ").ifBlank { visual.summaryMessage }}"
+                issues.add(detail)
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_visual_unreliable",
+                        layer = VerificationLayer.VISUAL_RELIABILITY,
+                        targetId = "visual_extraction",
+                        whatWasChecked = "Phase 3 visual certainty and readability",
+                        verificationMethod = "VisualUnderstandingValidator",
+                        actualResult = visual.overallUncertainty.key,
+                        supportingDetail = detail,
+                        provenance = "VisualUnderstandingValidator",
+                        limitations = limitations.toList(),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
+                        severity = VerificationSeverity.CRITICAL,
+                    )
                 )
-            )
+            } else if (hasMissingCells) {
+                val detail = "Table contains missing, empty, cropped, or [UNREADABLE] cells; completeness cannot be verified."
+                issues.add(detail)
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_visual_table_incomplete",
+                        layer = VerificationLayer.VISUAL_RELIABILITY,
+                        targetId = "table_cells",
+                        whatWasChecked = "Extracted table cell completeness",
+                        verificationMethod = "VisualUnderstandingValidator",
+                        actualResult = "Incomplete/uncertain cells detected",
+                        supportingDetail = detail,
+                        provenance = "VisualUnderstandingValidator",
+                        limitations = limitations.toList(),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
+                        severity = VerificationSeverity.CRITICAL,
+                    )
+                )
+            } else if (visual.status == VisualValidationStatus.REQUIRES_CORRECTION) {
+                val detail = "Visual structural consistency check flagged issues: ${visual.structuralIssues.joinToString("; ")}"
+                issues.add(detail)
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_visual_structural_mismatch",
+                        layer = VerificationLayer.VISUAL_RELIABILITY,
+                        targetId = "visual_structure",
+                        whatWasChecked = "Structural consistency between visual extraction and solution blocks",
+                        verificationMethod = "VisualUnderstandingValidator",
+                        actualResult = visual.status.name,
+                        supportingDetail = detail,
+                        provenance = "VisualUnderstandingValidator",
+                        limitations = limitations.toList(),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = ConsolidatedVerificationStatus.INVALID,
+                        severity = VerificationSeverity.WARNING,
+                    )
+                )
+            } else if (!usedCompactFallback) {
+                val hasWarnings = visual.uncertaintyWarnings.isNotEmpty()
+                val uncertain = visual.overallUncertainty.severity > 0 || hasWarnings || context.policy.blockVerificationOnVisualUncertainty
+                val detail = if (hasWarnings) {
+                    "Visual structure reviewed with warning(s): ${visual.uncertaintyWarnings.joinToString("; ")}"
+                } else {
+                    "Structural consistency passed, but original image accuracy is NOT independently verified."
+                }
+                if (hasWarnings) {
+                    limitations.addAll(visual.uncertaintyWarnings)
+                }
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_visual_structural_only",
+                        layer = VerificationLayer.VISUAL_RELIABILITY,
+                        targetId = "visual_structure",
+                        whatWasChecked = "Visual/table/element structural consistency only",
+                        verificationMethod = "VisualUnderstandingValidator",
+                        actualResult = "${visual.status.name} (imageAccuracyIndependentlyVerified=false)",
+                        supportingDetail = detail,
+                        provenance = "VisualUnderstandingValidator",
+                        limitations = limitations.toList(),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = if (uncertain && (visual.overallUncertainty.severity > 0 || hasWarnings)) {
+                            ConsolidatedVerificationStatus.PARTIALLY_VERIFIED
+                        } else {
+                            ConsolidatedVerificationStatus.UNVERIFIED
+                        },
+                    )
+                )
+            }
         }
 
         val status = VerificationStatusAggregator.aggregateMinor(evidence.map { it.status })
@@ -1112,7 +1150,7 @@ object VisualReliabilityLayer {
             summary = if (issues.isEmpty()) "Visual structure reviewed (not independently image-verified)." else issues.joinToString(" "),
             evidence = evidence,
             issues = issues,
-            limitations = limitations,
+            limitations = limitations.distinct(),
             independentlyVerified = false,
         ) to false
     }

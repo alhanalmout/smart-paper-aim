@@ -91,6 +91,8 @@ data class LastSolveTimingSummary(
     val failureCategory: String = "none",
     val geminiCallCount: Int = 0,
     val fallbackUsedCount: Int = 0,
+    val modelFailoverCount: Int = 0,
+    val finalModelUsed: String = "none",
     val primaryDomains: List<String> = emptyList(),
     val toolIdsUsed: List<String> = emptyList(),
     val verificationStatuses: List<String> = emptyList(),
@@ -123,16 +125,33 @@ object DiagnosticsHelper {
         "domain_guided_complex",
         "direct_single_pass_sufficient",
     )
+    private val ALLOWED_MODEL_NAMES: Set<String> = setOf(
+        PRIMARY_MODEL_NAME,
+        FALLBACK_MODEL_NAME,
+        "none",
+    )
     private val ALLOWED_STAGE_KEYS: Set<String> = PipelineStage.entries.map { it.key }.toSet()
     private val FAILURE_CATEGORY_MAP: Map<String, String> = mapOf(
+        "timeout" to "timeout",
         "TimeoutCancellationException" to "timeout",
         "CancellationException" to "cancelled",
         "cancelled" to "cancelled",
+        "quota_exceeded" to "quota_exceeded",
         "QuotaExceededException" to "quota_exceeded",
+        "request_timeout" to "request_timeout",
         "RequestTimeoutException" to "request_timeout",
+        "auth_or_app_check" to "auth_or_app_check",
+        "schema_rejected" to "schema_rejected",
+        "response_blocked" to "response_blocked",
+        "response_stopped" to "response_stopped",
         "ResponseStoppedException" to "response_stopped",
+        "empty_response" to "empty_response",
+        "invalid_response" to "invalid_response",
+        "invalid_bitmap" to "invalid_bitmap",
+        "server_error" to "server_error",
         "ServerException" to "server_error",
         "FirebaseFirestoreException" to "firestore_error",
+        "network_error" to "network_error",
         "IOException" to "network_error",
         "UnknownHostException" to "network_error",
         "SocketTimeoutException" to "network_error",
@@ -140,6 +159,7 @@ object DiagnosticsHelper {
         "IllegalArgumentException" to "illegal_argument",
         "persistence_error" to "persistence_error",
         "GuidedGenerationError" to "guided_generation_error",
+        "unexpected_error" to "unexpected_error",
     )
 
     /**
@@ -397,6 +417,12 @@ object DiagnosticsHelper {
         return if (stage.key in ALLOWED_STAGE_KEYS) stage.key else "unknown_stage"
     }
 
+    fun sanitizeModelName(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "none"
+        return if (trimmed in ALLOWED_MODEL_NAMES) trimmed else "unknown_model"
+    }
+
     fun formatDurationMs(durationMs: Long?): String =
         if (durationMs != null && durationMs >= 0L) "$durationMs ms" else "Not recorded"
 
@@ -490,6 +516,8 @@ object DiagnosticsHelper {
             failureCategory = safeFailureCategory,
             geminiCallCount = trace.geminiCallCount.coerceAtLeast(0),
             fallbackUsedCount = trace.fallbackUsedCount.coerceAtLeast(0),
+            modelFailoverCount = trace.modelFailoverCount.coerceAtLeast(0),
+            finalModelUsed = sanitizeModelName(trace.finalModelUsed),
             primaryDomains = sanitizeDomains(trace.primaryDomains),
             toolIdsUsed = sanitizeToolIds(trace.toolIdsUsed),
             verificationStatuses = sanitizeVerificationStatuses(trace.verificationStatuses),
@@ -535,7 +563,8 @@ object DiagnosticsHelper {
             appendLine("Firestore Save: $persistLine")
             appendLine("Failed Stage: ${summary.failedStage}")
             appendLine("Failure Category: ${summary.failureCategory}")
-            appendLine("Gemini Calls: ${summary.geminiCallCount} | Fallbacks: ${summary.fallbackUsedCount}")
+            appendLine("Gemini Calls: ${summary.geminiCallCount} | Presentation Fallbacks: ${summary.fallbackUsedCount} | Model Failovers: ${summary.modelFailoverCount}")
+            appendLine("Final Model: ${sanitizeModelName(summary.finalModelUsed)}")
             appendLine("Domains: ${summary.primaryDomains.ifEmpty { listOf("none") }.joinToString(",")}")
             appendLine("Tools: ${summary.toolIdsUsed.ifEmpty { listOf("none") }.joinToString(",")}")
             appendLine("Verification: ${summary.verificationStatuses.ifEmpty { listOf("none") }.joinToString(",")}")

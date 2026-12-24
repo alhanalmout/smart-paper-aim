@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -77,11 +76,14 @@ import com.example.presentation.PresentationContext
 import com.example.presentation.PresentationElementKind
 import com.example.presentation.PresentationPlan
 import com.example.presentation.PresentationSectionRole
+import com.example.presentation.PresentationVerificationSummary
 import com.example.orchestrator.ConsolidatedVerificationStatus
 import com.example.pipeline.PipelineMetadataSerializer
 import com.example.ui.solution.AdaptiveSolutionParser
+import com.example.ui.solution.BlockDirection
 import com.example.ui.solution.ParsedSolution
 import com.example.ui.solution.SolutionBlockRegistry
+import com.example.ui.solution.renderers.SafeMathText
 import com.example.ui.solution.renderers.rememberDefaultSolutionBlockRegistry
 import com.example.ui.theme.ArabicFontFamily
 import com.example.ui.theme.BodyFontFamily
@@ -545,6 +547,7 @@ fun PaperSolutionDetailContent(
                     index = index,
                     question = question,
                     parsedSolution = parsedSolution,
+                    presentationPlan = presentationPlans[index],
                     initiallyExpanded = index == 0,
                 )
             }
@@ -555,12 +558,95 @@ fun PaperSolutionDetailContent(
 }
 
 @Composable
+private fun rememberVerificationSummary(
+    question: SolvedQuestion,
+    presentationPlan: PresentationPlan?,
+): PresentationVerificationSummary? {
+    val persistedSummary = remember(
+        question.verificationStatus,
+        question.verificationSummaryJson,
+        question.correctionSummaryJson,
+        question.visualUncertaintyLevel,
+    ) {
+        PipelineMetadataSerializer.decodePersistedVerificationSummary(question)
+    }
+    return presentationPlan?.verificationSummary ?: persistedSummary
+}
+
+@Composable
+private fun QuestionVerificationBanner(
+    summary: PresentationVerificationSummary,
+    testTag: String,
+) {
+    val badgeColor = when (summary.overallStatus) {
+        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.secondaryContainer
+        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.errorContainer
+        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val badgeTextColor = when (summary.overallStatus) {
+        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.onSecondaryContainer
+        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.onErrorContainer
+        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        color = badgeColor,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "Verification: ${summary.statusLabel}",
+                style = MaterialTheme.typography.labelMedium,
+                color = badgeTextColor,
+            )
+            if (summary.hasSevereVisualUncertainty) {
+                Text(
+                    text = "Visual uncertainty detected — image accuracy is not independently verified.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = badgeTextColor,
+                )
+            }
+            if (summary.missingDataFindings.isNotEmpty()) {
+                Text(
+                    text = summary.missingDataFindings.first(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = badgeTextColor,
+                )
+            }
+            if (summary.invalidFindings.isNotEmpty()) {
+                Text(
+                    text = summary.invalidFindings.first(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = badgeTextColor,
+                )
+            }
+            if (summary.compactSchemaFallbackUsed) {
+                Text(
+                    text = "Compact schema fallback used — structured blocks and visual extraction metadata were omitted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = badgeTextColor,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuestionSolutionCard(
     index: Int,
     question: SolvedQuestion,
     parsedSolution: ParsedSolution?,
+    presentationPlan: PresentationPlan? = null,
     initiallyExpanded: Boolean,
 ) {
+    val verificationSummary = rememberVerificationSummary(question, presentationPlan)
     var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
     val isRtl = remember(question.questionText, question.finalAnswer) {
         containsArabic(question.questionText) || containsArabic(question.finalAnswer)
@@ -631,13 +717,14 @@ private fun QuestionSolutionCard(
                     }
                 }
 
-                Text(
+                SafeMathText(
                     text = question.questionText,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontFamily = textFamily,
                         fontWeight = FontWeight.Medium
                     ),
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    direction = if (isRtl) BlockDirection.RTL else BlockDirection.LTR,
                 )
 
                 // Highlighted Final Answer block with crisp start bar
@@ -663,12 +750,21 @@ private fun QuestionSolutionCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                         )
-                        Text(
+                        SafeMathText(
                             text = question.finalAnswer,
                             style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            direction = if (containsArabic(question.finalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
+                            codeColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                     }
+                }
+
+                verificationSummary?.let { ver ->
+                    QuestionVerificationBanner(
+                        summary = ver,
+                        testTag = "classic_verification_banner_$index",
+                    )
                 }
 
                 AnimatedVisibility(visible = expanded && displaySteps.isNotEmpty()) {
@@ -682,6 +778,7 @@ private fun QuestionSolutionCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         displaySteps.forEachIndexed { idx, step ->
+                            val stepIsRtl = containsArabic(step)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -698,11 +795,14 @@ private fun QuestionSolutionCard(
                                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                     )
                                 }
-                                Text(
+                                SafeMathText(
                                     text = step,
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = textFamily),
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = if (stepIsRtl) ArabicFontFamily else BodyFontFamily
+                                    ),
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f)
+                                    direction = if (stepIsRtl) BlockDirection.RTL else BlockDirection.LTR,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -710,10 +810,11 @@ private fun QuestionSolutionCard(
                 }
 
                 if (question.confidenceNote.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = question.confidenceNote,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = textFamily),
-                        color = MaterialTheme.colorScheme.tertiary
+                        color = MaterialTheme.colorScheme.tertiary,
+                        direction = if (containsArabic(question.confidenceNote)) BlockDirection.RTL else BlockDirection.LTR,
                     )
                 }
             }
@@ -732,6 +833,7 @@ private fun IntelligentQuestionSolutionCard(
     onCopyAnswer: (String) -> Unit,
 ) {
     var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
+    val verificationSummary = rememberVerificationSummary(question, presentationPlan)
     val isRtl = remember(question.questionText, question.finalAnswer) {
         containsArabic(question.questionText) || containsArabic(question.finalAnswer)
     }
@@ -815,16 +917,16 @@ private fun IntelligentQuestionSolutionCard(
                     }
                 }
 
-                SelectionContainer {
-                    Text(
-                        text = question.questionText,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontFamily = textFamily,
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                SafeMathText(
+                    text = question.questionText,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontFamily = textFamily,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    direction = if (isRtl) BlockDirection.RTL else BlockDirection.LTR,
+                    selectable = true,
+                )
 
                 if (question.finalAnswer.isNotBlank()) {
                     Row(
@@ -852,13 +954,14 @@ private fun IntelligentQuestionSolutionCard(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                             )
-                            SelectionContainer {
-                                Text(
-                                    text = question.finalAnswer,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
+                            SafeMathText(
+                                text = question.finalAnswer,
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                direction = if (containsArabic(question.finalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
+                                codeColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectable = true,
+                            )
                         }
                         IconButton(
                             onClick = { onCopyAnswer(question.finalAnswer) },
@@ -872,6 +975,13 @@ private fun IntelligentQuestionSolutionCard(
                             )
                         }
                     }
+                }
+
+                verificationSummary?.let { ver ->
+                    QuestionVerificationBanner(
+                        summary = ver,
+                        testTag = "presentation_verification_banner_$index",
+                    )
                 }
 
                 AnimatedVisibility(visible = expanded) {
@@ -906,58 +1016,6 @@ private fun IntelligentQuestionSolutionCard(
                                     .padding(top = 2.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                // Separated verification status banner (live Phase 7 report OR persisted read-only summary)
-                                val effectiveVerificationSummary = presentationPlan.verificationSummary
-                                    ?: remember(question.verificationStatus, question.verificationSummaryJson, question.correctionSummaryJson, question.visualUncertaintyLevel) {
-                                        PipelineMetadataSerializer.decodePersistedVerificationSummary(question)
-                                    }
-                                effectiveVerificationSummary?.let { ver ->
-                                    val badgeColor = when (ver.overallStatus) {
-                                        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.secondaryContainer
-                                        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.errorContainer
-                                        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.tertiaryContainer
-                                        else -> MaterialTheme.colorScheme.surfaceVariant
-                                    }
-                                    val badgeTextColor = when (ver.overallStatus) {
-                                        ConsolidatedVerificationStatus.VERIFIED -> MaterialTheme.colorScheme.onSecondaryContainer
-                                        ConsolidatedVerificationStatus.INVALID -> MaterialTheme.colorScheme.onErrorContainer
-                                        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.onTertiaryContainer
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                    Surface(
-                                        color = badgeColor,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("presentation_verification_banner_$index")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                                        ) {
-                                            Text(
-                                                text = "Verification: ${ver.statusLabel}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = badgeTextColor,
-                                            )
-                                            if (ver.hasSevereVisualUncertainty) {
-                                                Text(
-                                                    text = "Visual uncertainty detected — image accuracy is not independently verified.",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = badgeTextColor,
-                                                )
-                                            }
-                                            if (ver.invalidFindings.isNotEmpty()) {
-                                                Text(
-                                                    text = ver.invalidFindings.first(),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = badgeTextColor,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
                                 // Organized domain-profile sections rendering exact original SolutionBlock references
                                 presentationPlan.sections.forEach { section ->
                                     val sectionBlocks = section.elements.mapNotNull { it.sourceBlock }
@@ -1055,11 +1113,15 @@ private fun IntelligentQuestionSolutionCard(
                                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                                 )
                                             }
-                                            Text(
+                                            val stepIsRtl = containsArabic(step)
+                                            SafeMathText(
                                                 text = step,
-                                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = textFamily),
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontFamily = if (stepIsRtl) ArabicFontFamily else BodyFontFamily
+                                                ),
                                                 color = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.weight(1f)
+                                                direction = if (stepIsRtl) BlockDirection.RTL else BlockDirection.LTR,
+                                                modifier = Modifier.weight(1f),
                                             )
                                         }
                                     }
@@ -1070,10 +1132,11 @@ private fun IntelligentQuestionSolutionCard(
                 }
 
                 if (question.confidenceNote.isNotBlank()) {
-                    Text(
+                    SafeMathText(
                         text = question.confidenceNote,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = textFamily),
-                        color = MaterialTheme.colorScheme.tertiary
+                        color = MaterialTheme.colorScheme.tertiary,
+                        direction = if (containsArabic(question.confidenceNote)) BlockDirection.RTL else BlockDirection.LTR,
                     )
                 }
             }

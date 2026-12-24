@@ -382,8 +382,203 @@ object VisualUnderstandingValidator {
             }
         }
 
-        // 4. Visual structure check: if visual elements include a chart with data, ensure it's structured
-        // and check that question text isn't needlessly duplicated inside multiple blocks.
+        // Compute limitation acknowledgement up front so non-table visual checks can share it.
+        val noteOrAnswerMentionsLimitation = question.confidenceNote.isNotBlank() ||
+            UNREADABLE_TOKEN_REGEX.containsMatchIn(question.finalAnswer) ||
+            listOf("unclear", "unreadable", "cropped", "incomplete", "ambiguous", "low confidence", "غير واضح", "مقصوص", "ناقص")
+                .any { token ->
+                    token in question.finalAnswer.lowercase(Locale.ROOT) ||
+                        token in question.confidenceNote.lowercase(Locale.ROOT)
+                }
+
+        val solutionOnlyText = buildString {
+            append(question.finalAnswer).append('\n')
+            append(question.confidenceNote).append('\n')
+            question.steps.forEach { append(it).append('\n') }
+            append(AdaptiveSolutionParser.toReadableText(parsed.blocks))
+        }
+
+        // 4. Visual structure checks beyond tables: charts, diagrams, figures, code, formulas,
+        // handwritten annotations, table elements lacking specs, and element cross-references.
+        val parsedBlockCharts = parsed.blocks.filterIsInstance<SolutionBlock.Chart>()
+        val parsedBlockCodes = parsed.blocks.filterIsInstance<SolutionBlock.Code>()
+        val hasMathBlock = parsed.blocks.any { it is SolutionBlock.Formula || it is SolutionBlock.Substitution }
+
+        // 4a. TABLE elements with neither extracted table specs nor rendered Table blocks
+        val tableElements = elements.filter { it.kind == VisualContentKind.TABLE }
+        if (tableElements.isNotEmpty() && extractedTables.isEmpty() && parsedBlockTables.isEmpty()) {
+            val readableTables = tableElements.count { it.confidence.severity < VisualUncertaintyLevel.CROPPED_INCOMPLETE.severity }
+            if (readableTables > 0) {
+                structuralIssues.add(
+                    "Visual extraction detected $readableTables readable table element(s), but no table specification or structured `table` block was preserved."
+                )
+            } else {
+                uncertaintyWarnings.add(
+                    "Table element(s) were marked unreadable or cropped and could not be rendered as structured `table` blocks."
+                )
+                if (!noteOrAnswerMentionsLimitation) {
+                    structuralIssues.add(
+                        "Unreadable or cropped table element(s) were omitted without acknowledging the limitation."
+                    )
+                }
+            }
+        }
+
+        // 4b. CHART elements vs SolutionBlock.Chart
+        val chartElements = elements.filter { it.kind == VisualContentKind.CHART }
+        if (chartElements.isNotEmpty()) {
+            val readableChartCount = chartElements.count { it.confidence.severity < VisualUncertaintyLevel.CROPPED_INCOMPLETE.severity }
+            if (parsedBlockCharts.isEmpty()) {
+                if (readableChartCount > 0) {
+                    structuralIssues.add(
+                        "Visual extraction detected $readableChartCount readable chart(s), but structured `chart` block(s) were omitted."
+                    )
+                } else {
+                    uncertaintyWarnings.add(
+                        "Chart element(s) were marked unreadable or cropped and no structured `chart` block could be rendered."
+                    )
+                    if (!noteOrAnswerMentionsLimitation) {
+                        structuralIssues.add(
+                            "Unreadable or cropped chart element(s) were omitted without acknowledging the limitation."
+                        )
+                    }
+                }
+            } else if (readableChartCount > parsedBlockCharts.size) {
+                structuralIssues.add(
+                    "Visual extraction detected $readableChartCount readable chart(s), but only ${parsedBlockCharts.size} structured `chart` block(s) were preserved."
+                )
+            }
+            chartElements.filter { it.confidence != VisualUncertaintyLevel.CLEAR }.forEach { elem ->
+                val desc = formatElementDescriptor(elem)
+                uncertaintyWarnings.add("Chart $desc has visual uncertainty (${elem.confidence.key}).")
+                if (elem.confidence in setOf(VisualUncertaintyLevel.CROPPED_INCOMPLETE, VisualUncertaintyLevel.UNREADABLE) &&
+                    !noteOrAnswerMentionsLimitation
+                ) {
+                    structuralIssues.add("Chart $desc is ${elem.confidence.key}, but the limitation was not reported.")
+                }
+            }
+        }
+
+        // 4c. Collect referenced labels & known labels for cross-reference verification
+        val referencedLabelsLower = elements
+            .flatMap { it.referencedElementLabels }
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        val knownLabelsLower = buildSet {
+            elements.forEach { elem ->
+                elem.label.trim().lowercase(Locale.ROOT).takeIf(String::isNotEmpty)?.let(::add)
+            }
+            extractedTables.forEach { table ->
+                table.title.trim().lowercase(Locale.ROOT).takeIf(String::isNotEmpty)?.let(::add)
+            }
+            parsed.blocks.forEach { block ->
+                val blockLabel = when (block) {
+                    is SolutionBlock.Table -> block.title
+                    is SolutionBlock.Chart -> block.title
+                    is SolutionBlock.Gantt -> block.title
+                    is SolutionBlock.Formula -> block.label
+                    is SolutionBlock.Code -> block.title
+                    is SolutionBlock.Substitution -> block.title
+                    is SolutionBlock.ListBlock -> block.title
+                    is SolutionBlock.Callout -> block.title
+                    is SolutionBlock.FallbackText -> block.title
+                    else -> ""
+                }.trim().lowercase(Locale.ROOT)
+                if (blockLabel.isNotEmpty()) add(blockLabel)
+            }
+        }
+
+        elements.forEach { elem ->
+            elem.referencedElementLabels.forEach { rawRef ->
+                val refNorm = rawRef.trim().lowercase(Locale.ROOT)
+                if (refNorm.isNotEmpty()) {
+                    val resolved = knownLabelsLower.any { known ->
+                        known == refNorm || known.contains(refNorm) || refNorm.contains(known)
+                    }
+                    if (!resolved) {
+                        val srcDesc = elem.label.ifBlank { elem.kind.key }
+                        uncertaintyWarnings.add(
+                            "Element '$srcDesc' references '$rawRef', which was not found in extracted elements or structured blocks."
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4d. DIAGRAM and FIGURE_ILLUSTRATION elements
+        val solutionTokens = extractSignificantTokens(solutionOnlyText)
+        elements.filter {
+            it.kind == VisualContentKind.DIAGRAM || it.kind == VisualContentKind.FIGURE_ILLUSTRATION
+        }.forEach { elem ->
+            val desc = formatElementDescriptor(elem)
+            val kindLabel = if (elem.kind == VisualContentKind.DIAGRAM) "Diagram" else "Figure"
+            if (elem.confidence != VisualUncertaintyLevel.CLEAR) {
+                uncertaintyWarnings.add("$kindLabel $desc has visual uncertainty (${elem.confidence.key}).")
+                if (elem.confidence in setOf(VisualUncertaintyLevel.CROPPED_INCOMPLETE, VisualUncertaintyLevel.UNREADABLE) &&
+                    !noteOrAnswerMentionsLimitation
+                ) {
+                    structuralIssues.add("$kindLabel $desc is ${elem.confidence.key}, but the limitation was not reported.")
+                }
+            }
+            val elemLabelLower = elem.label.trim().lowercase(Locale.ROOT)
+            val isReferenced = elemLabelLower.isNotEmpty() && referencedLabelsLower.any { ref ->
+                ref == elemLabelLower || ref.contains(elemLabelLower) || elemLabelLower.contains(ref)
+            }
+            if (isReferenced) {
+                val elemTokens = extractSignificantTokens("${elem.label} ${elem.note}")
+                if (elemTokens.isNotEmpty() && elemTokens.none { it in solutionTokens }) {
+                    uncertaintyWarnings.add(
+                        "Referenced $kindLabel $desc was not reflected in the solution text or structured blocks."
+                    )
+                }
+            }
+        }
+
+        // 4e. CODE elements
+        val readableCodeElements = elements.filter {
+            it.kind == VisualContentKind.CODE &&
+                it.confidence.severity < VisualUncertaintyLevel.CROPPED_INCOMPLETE.severity
+        }
+        if (readableCodeElements.isNotEmpty() &&
+            parsedBlockCodes.isEmpty() &&
+            !CODE_SYNTAX_REGEX.containsMatchIn(solutionOnlyText)
+        ) {
+            structuralIssues.add(
+                "Visual extraction detected readable code element(s), but no structured `code` block or code snippet was preserved in the solution."
+            )
+        }
+
+        // 4f. MATHEMATICAL_FORMULA elements
+        val readableFormulaElements = elements.filter {
+            it.kind == VisualContentKind.MATHEMATICAL_FORMULA &&
+                it.confidence.severity < VisualUncertaintyLevel.CROPPED_INCOMPLETE.severity
+        }
+        if (readableFormulaElements.isNotEmpty() &&
+            !hasMathBlock &&
+            !MATH_SYMBOL_REGEX.containsMatchIn(solutionOnlyText)
+        ) {
+            uncertaintyWarnings.add(
+                "Visual extraction detected mathematical formula element(s), but no structured formula block or mathematical notation was found in the solution."
+            )
+        }
+
+        // 4g. HANDWRITTEN_ANNOTATION elements
+        elements.filter { it.kind == VisualContentKind.HANDWRITTEN_ANNOTATION && it.confidence != VisualUncertaintyLevel.CLEAR }
+            .forEach { elem ->
+                val desc = formatElementDescriptor(elem)
+                uncertaintyWarnings.add("Handwritten annotation $desc has visual uncertainty (${elem.confidence.key}).")
+                if (elem.confidence in setOf(VisualUncertaintyLevel.CROPPED_INCOMPLETE, VisualUncertaintyLevel.UNREADABLE) &&
+                    !noteOrAnswerMentionsLimitation
+                ) {
+                    structuralIssues.add(
+                        "Handwritten annotation $desc is ${elem.confidence.key}, but the limitation was not reported."
+                    )
+                }
+            }
+
+        // 4h. Check that question text isn't needlessly duplicated inside multiple blocks.
         if (parsed.blocks.size >= 3 && question.questionText.length >= 40) {
             val normalizedPrompt = question.questionText.trim().lowercase(Locale.ROOT)
             val duplicatedBlocks = parsed.blocks.count { block ->
@@ -416,7 +611,13 @@ object VisualUnderstandingValidator {
                     }
                 }
             }
-            val allCoords = (coordsDesc + blockCoordsDesc).distinct()
+            val nonTableUncertainDesc = elements
+                .filter { it.kind != VisualContentKind.TABLE && it.confidence != VisualUncertaintyLevel.CLEAR }
+                .map { elem ->
+                    val labelPart = elem.label.ifBlank { elem.kind.key }
+                    "$labelPart (${elem.confidence.key})"
+                }
+            val allCoords = (coordsDesc + blockCoordsDesc + nonTableUncertainDesc).distinct()
 
             val msg = buildString {
                 when (worstUncertainty) {
@@ -436,14 +637,6 @@ object VisualUnderstandingValidator {
                 }
             }
             uncertaintyWarnings.add(msg)
-
-            val noteOrAnswerMentionsLimitation = question.confidenceNote.isNotBlank() ||
-                UNREADABLE_TOKEN_REGEX.containsMatchIn(question.finalAnswer) ||
-                listOf("unclear", "unreadable", "cropped", "incomplete", "ambiguous", "low confidence", "غير واضح", "مقصوص", "ناقص")
-                    .any { token ->
-                        token in question.finalAnswer.lowercase(Locale.ROOT) ||
-                            token in question.confidenceNote.lowercase(Locale.ROOT)
-                    }
 
             if (!canProceed && !noteOrAnswerMentionsLimitation) {
                 structuralIssues.add(
@@ -503,6 +696,30 @@ object VisualUnderstandingValidator {
             summaryMessage = summary,
         )
     }
+
+    private val CODE_SYNTAX_REGEX = Regex(
+        "(```|\\b(?:fun|def|class|struct|void|int|public|private|return|for|while|if)\\b\\s*[a-zA-Z_]|[{};].*[{};])",
+    )
+
+    private val MATH_SYMBOL_REGEX = Regex("[=\\\\^/∫∑√]")
+
+    private val NON_TABLE_STOP_WORDS = setOf(
+        "the", "and", "for", "with", "from", "this", "that", "fig", "figure", "diagram",
+        "chart", "graph", "plot", "image", "shown", "below", "above", "see", "into",
+    )
+
+    private fun formatElementDescriptor(elem: VisualElementSpec): String = when {
+        elem.label.isNotBlank() && elem.note.isNotBlank() -> "'${elem.label}' (${elem.note})"
+        elem.label.isNotBlank() -> "'${elem.label}'"
+        elem.note.isNotBlank() -> "(${elem.note})"
+        else -> "#${elem.readingOrder}"
+    }
+
+    private fun extractSignificantTokens(text: String): Set<String> =
+        text.lowercase(Locale.ROOT)
+            .split(Regex("[^a-z0-9\\u0600-\\u06ff]+"))
+            .filter { it.length >= 3 && it !in NON_TABLE_STOP_WORDS }
+            .toSet()
 
     private fun readNonEmptyStrings(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()

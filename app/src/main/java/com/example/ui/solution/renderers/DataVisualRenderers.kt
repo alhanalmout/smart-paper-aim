@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.solution.ChartType
+import com.example.ui.solution.MathExpressionParser
 import com.example.ui.solution.SolutionBlock
 import com.example.ui.theme.MonoFontFamily
 
@@ -119,19 +120,41 @@ fun TableBlockView(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 for (c in 0 until columnCount) {
-                                    Text(
-                                        text = block.headers.getOrElse(c) { "" },
-                                        style = MaterialTheme.typography.labelLarge.copy(
-                                            fontFamily = fontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = colorScheme.onPrimaryContainer,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .width(columnWidth)
-                                            .padding(horizontal = 6.dp),
-                                    )
+                                    val headerText = block.headers.getOrElse(c) { "" }
+                                    val headerHasMath = remember(headerText) {
+                                        MathExpressionParser.containsPotentialMath(
+                                            MathExpressionParser.segmentTextWithMath(headerText)
+                                        )
+                                    }
+                                    if (headerHasMath) {
+                                        SafeMathText(
+                                            text = headerText,
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontFamily = fontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = colorScheme.onPrimaryContainer,
+                                            direction = block.direction,
+                                            enableMarkdown = false,
+                                            modifier = Modifier
+                                                .width(columnWidth)
+                                                .padding(horizontal = 6.dp),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = headerText,
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontFamily = fontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = colorScheme.onPrimaryContainer,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .width(columnWidth)
+                                                .padding(horizontal = 6.dp),
+                                        )
+                                    }
                                 }
                             }
                             HorizontalDivider(color = colorScheme.outlineVariant)
@@ -149,17 +172,39 @@ fun TableBlockView(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 for (c in 0 until columnCount) {
-                                    Text(
-                                        text = row.getOrElse(c) { "" },
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = fontFamily,
-                                            fontSize = 13.sp,
-                                        ),
-                                        color = colorScheme.onSurface,
-                                        modifier = Modifier
-                                            .width(columnWidth)
-                                            .padding(horizontal = 6.dp),
-                                    )
+                                    val cellText = row.getOrElse(c) { "" }
+                                    val cellHasMath = remember(cellText) {
+                                        MathExpressionParser.containsPotentialMath(
+                                            MathExpressionParser.segmentTextWithMath(cellText)
+                                        )
+                                    }
+                                    if (cellHasMath) {
+                                        SafeMathText(
+                                            text = cellText,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = fontFamily,
+                                                fontSize = 13.sp,
+                                            ),
+                                            color = colorScheme.onSurface,
+                                            direction = block.direction,
+                                            enableMarkdown = false,
+                                            modifier = Modifier
+                                                .width(columnWidth)
+                                                .padding(horizontal = 6.dp),
+                                        )
+                                    } else {
+                                        Text(
+                                            text = cellText,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = fontFamily,
+                                                fontSize = 13.sp,
+                                            ),
+                                            color = colorScheme.onSurface,
+                                            modifier = Modifier
+                                                .width(columnWidth)
+                                                .padding(horizontal = 6.dp),
+                                        )
+                                    }
                                 }
                             }
                             if (rIndex < block.rows.lastIndex) {

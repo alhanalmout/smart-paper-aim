@@ -727,4 +727,71 @@ class ResultsScreenIntegrationTest {
         composeTestRule.onNodeWithTag("intelligent_question_card_0").assertIsDisplayed()
         composeTestRule.onNodeWithText("Halve the search interval at each comparison.").assertIsDisplayed()
     }
+
+    @Test
+    fun verificationAndInsufficientDataBanners_displayConsistentlyInClassicAndIntelligentUiIncludingCollapsed() {
+        val invalidQ = SolvedQuestion(
+            number = "Q1",
+            questionText = "Compute 2 + 2.",
+            finalAnswer = "5",
+            steps = listOf("2 + 2 = 5"),
+            verificationStatus = "invalid",
+            verificationSummaryJson = """{"status":"invalid","independent":false,"firstInvalid":"Arithmetic mismatch: 2 + 2 != 5."}""",
+        )
+        val insufficientCompactQ = SolvedQuestion(
+            number = "Q2",
+            questionText = "Read the cropped chart.",
+            finalAnswer = "Insufficient data",
+            steps = listOf("Axis labels are missing."),
+            verificationStatus = "insufficient_data",
+            visualUncertaintyLevel = "cropped_incomplete",
+            verificationSummaryJson = """{"status":"insufficient_data","independent":false,"compactFallback":true,"firstMissing":"Missing y-axis scale values."}""",
+        )
+        val legacyQ = SolvedQuestion(
+            number = "Q3",
+            questionText = "Define entropy.",
+            finalAnswer = "Measure of disorder.",
+            steps = listOf("State thermodynamic definition."),
+        )
+        val paper = buildPaper(
+            id = "ver_parity_1",
+            questions = listOf(invalidQ, insufficientCompactQ, legacyQ),
+        )
+
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                PaperSolutionDetailContent(
+                    paper = paper,
+                    onRetry = {},
+                    onCopied = {},
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Classic UI: Q1 expanded, Q2 collapsed, Q3 legacy (no banner)
+        composeTestRule.onNodeWithTag("classic_verification_banner_0").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Arithmetic mismatch: 2 + 2 != 5.").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("classic_verification_banner_1").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Missing y-axis scale values.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Visual uncertainty detected — image accuracy is not independently verified.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Compact schema fallback used — structured blocks and visual extraction metadata were omitted.").assertIsDisplayed()
+
+        assertTrue(composeTestRule.onAllNodesWithTag("classic_verification_banner_2").fetchSemanticsNodes().isEmpty())
+
+        // Switch to Intelligent UI and verify identical banner visibility (including collapsed Q2)
+        composeTestRule.onNodeWithTag("view_mode_toggle_button").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("presentation_verification_banner_0").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Arithmetic mismatch: 2 + 2 != 5.").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("presentation_verification_banner_1").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Missing y-axis scale values.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Visual uncertainty detected — image accuracy is not independently verified.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Compact schema fallback used — structured blocks and visual extraction metadata were omitted.").assertIsDisplayed()
+
+        assertTrue(composeTestRule.onAllNodesWithTag("presentation_verification_banner_2").fetchSemanticsNodes().isEmpty())
+    }
 }

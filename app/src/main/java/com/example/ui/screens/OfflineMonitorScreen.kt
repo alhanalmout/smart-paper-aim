@@ -62,19 +62,17 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.camera.CameraController
 import com.example.camera.CameraPreviewSurface
+import com.example.camera.OfflineCaptureCoordinator
 import com.example.camera.PaperAnalyzer
-import com.example.camera.PaperImageProcessor
 import com.example.data.DetectionPhase
 import com.example.data.DetectionSettings
 import com.example.data.DetectionSnapshot
 import com.example.ui.theme.AmberFocus
 import com.example.ui.theme.OpticalNavy
 import com.example.ui.theme.ScannerTealBright
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Local-only CameraX monitor shown when Firebase configuration is missing.
@@ -93,6 +91,12 @@ fun OfflineMonitorScreen(
 
     BackHandler(onBack = onBack)
 
+    val captureCoordinator = remember(context, scope) {
+        OfflineCaptureCoordinator(
+            appContext = context.applicationContext,
+            scope = scope,
+        )
+    }
     val settings = remember { DetectionSettings() }
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -100,14 +104,13 @@ fun OfflineMonitorScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var isMonitoring by remember { mutableStateOf(false) }
-    var isCapturing by remember { mutableStateOf(false) }
+    val isMonitoring by captureCoordinator.isMonitoring.collectAsStateWithLifecycle()
+    val isCapturing by captureCoordinator.isCapturing.collectAsStateWithLifecycle()
     var cameraReady by remember { mutableStateOf(false) }
     var useBackCamera by remember { mutableStateOf(true) }
     var cameraError by remember { mutableStateOf<String?>(null) }
-    var localCaptureCount by remember { mutableIntStateOf(0) }
-    var lastLocalStatus by remember { mutableStateOf("Ready for local paper detection.") }
-    var knownHashes by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val localCaptureCount by captureCoordinator.localCaptureCount.collectAsStateWithLifecycle()
+    val lastLocalStatus by captureCoordinator.lastLocalStatus.collectAsStateWithLifecycle()
     var snapshot by remember { mutableStateOf(DetectionSnapshot()) }
 
     val currentIsMonitoring by rememberUpdatedState(isMonitoring)
@@ -118,7 +121,7 @@ fun OfflineMonitorScreen(
                     PackageManager.PERMISSION_GRANTED
                 hasCameraPermission = granted
                 if (!granted && currentIsMonitoring) {
-                    isMonitoring = false
+                    captureCoordinator.setMonitoring(false)
                 }
             }
         }
@@ -132,67 +135,53 @@ fun OfflineMonitorScreen(
         hasCameraPermission = granted
         if (granted) {
             cameraError = null
-            isMonitoring = true
+            captureCoordinator.setMonitoring(true)
         } else {
-            lastLocalStatus = "Camera permission denied."
+            captureCoordinator.updateStatus("Camera permission denied.")
         }
     }
 
     val controller = remember { CameraController() }
-    val monitoringRef = remember { mutableStateOf(isMonitoring) }
-    val capturingRef = remember { mutableStateOf(isCapturing) }
-    val hashesRef = remember { mutableStateOf(knownHashes) }
-    monitoringRef.value = isMonitoring
-    capturingRef.value = isCapturing
-    hashesRef.value = knownHashes
 
-    val saveLocalCapture: (android.graphics.Bitmap, String, String, () -> Unit) -> Unit =
-        { bitmap, hashHex, sourceLabel, onDone ->
-            scope.launch {
-                try {
-                    val fileKey = "local_${System.currentTimeMillis()}"
-                    val savedPath = withContext(Dispatchers.IO) {
-                        PaperImageProcessor.saveCaptureJpeg(context, bitmap, fileKey)
-                    }
-                    if (savedPath != null) {
-                        if (hashHex.isNotBlank()) {
-                            knownHashes = knownHashes + hashHex.uppercase()
-                        }
-                        localCaptureCount += 1
-                        lastLocalStatus = "$sourceLabel saved locally (hash ${hashHex.take(6).ifBlank { "—" }}). Cloud AI & sync disabled."
-                    } else {
-                        lastLocalStatus = "Could not save local capture image."
-                    }
-                } finally {
-                    isCapturing = false
-                    onDone()
-                }
-            }
-        }
-
-    val analyzer = remember(controller) {
+    val analyzer = remember(controller, captureCoordinator) {
         lateinit var instance: PaperAnalyzer
         instance = PaperAnalyzer(
             settingsProvider = { settings },
-            knownHashesProvider = { hashesRef.value },
-            isMonitoringProvider = { monitoringRef.value },
-            isBusyCapturingProvider = { capturingRef.value },
+            knownHashesProvider = { captureCoordinator.currentKnownHashes() },
+            isMonitoringProvider = { captureCoordinator.isMonitoringActive() },
+            isBusyCapturingProvider = { captureCoordinator.isCaptureBusy() },
             onStatusUpdate = { snap -> snapshot = snap },
-            onAutoCaptureTriggered = { snap ->
-                isCapturing = true
-                controller.capturePhoto(
-                    onCaptured = { bitmap ->
-                        saveLocalCapture(bitmap, snap.currentHashHex, "Auto-capture") {
-                            instance.notifyCaptureFinished()
-                        }
-                    },
-                    onError = { err ->
-                        isCapturing = false
-                        instance.notifyCaptureFinished()
-                        lastLocalStatus = err
-                    }
+            onAutoCaptureTriggeredWithToken = { snap, analyzerToken ->
+                val offlineToken = captureCoordinator.beginCapture(
+                    analyzerToken = analyzerToken,
+                    onTimeout = { instance.completeCapture(analyzerToken) },
                 )
-            }
+                if (offlineToken == null) {
+                    instance.completeCapture(analyzerToken)
+                } else {
+                    controller.capturePhoto(
+                        onCaptured = { bitmap ->
+                            captureCoordinator.completeWithBitmap(
+                                token = offlineToken,
+                                bitmap = bitmap,
+                                snapshotHashHex = snap.currentHashHex,
+                                sourceLabel = "Auto-capture",
+                                onAnalyzerComplete = { instance.completeCapture(analyzerToken) },
+                            )
+                        },
+                        onError = { err ->
+                            captureCoordinator.failCapture(
+                                token = offlineToken,
+                                errorMessage = err,
+                                onAnalyzerComplete = { instance.completeCapture(analyzerToken) },
+                            )
+                        }
+                    )
+                }
+            },
+            onPendingCaptureTimedOut = { timedOutAnalyzerToken ->
+                captureCoordinator.onAnalyzerTimeout(timedOutAnalyzerToken)
+            },
         )
         instance
     }
@@ -437,13 +426,13 @@ fun OfflineMonitorScreen(
             Button(
                 onClick = {
                     if (isMonitoring) {
-                        isMonitoring = false
+                        captureCoordinator.setMonitoring(false)
                         analyzer.resetCycle()
                         snapshot = DetectionSnapshot(phase = DetectionPhase.STOPPED, statusMessage = "Monitor paused")
                     } else if (hasCameraPermission) {
                         cameraError = null
                         analyzer.resetCycle()
-                        isMonitoring = true
+                        captureCoordinator.setMonitoring(true)
                     } else {
                         permissionLauncher.launch(Manifest.permission.CAMERA)
                     }
@@ -468,20 +457,36 @@ fun OfflineMonitorScreen(
 
             FilledTonalIconButton(
                 onClick = {
-                    if (isMonitoring && cameraReady && !isCapturing) {
-                        isCapturing = true
-                        controller.capturePhoto(
-                            onCaptured = { bitmap ->
-                                val metrics = PaperImageProcessor.analyzeBitmap(bitmap)
-                                saveLocalCapture(bitmap, metrics.dHashHex, "Manual capture") {
-                                    analyzer.notifyCaptureFinished()
-                                }
-                            },
-                            onError = { err ->
-                                isCapturing = false
-                                lastLocalStatus = err
+                    if (isMonitoring && cameraReady && !captureCoordinator.isCaptureBusy()) {
+                        val analyzerToken = analyzer.tryBeginCapture()
+                        if (analyzerToken != null) {
+                            val offlineToken = captureCoordinator.beginCapture(
+                                analyzerToken = analyzerToken,
+                                onTimeout = { analyzer.completeCapture(analyzerToken) },
+                            )
+                            if (offlineToken == null) {
+                                analyzer.completeCapture(analyzerToken)
+                            } else {
+                                controller.capturePhoto(
+                                    onCaptured = { bitmap ->
+                                        captureCoordinator.completeWithBitmap(
+                                            token = offlineToken,
+                                            bitmap = bitmap,
+                                            snapshotHashHex = null,
+                                            sourceLabel = "Manual capture",
+                                            onAnalyzerComplete = { analyzer.completeCapture(analyzerToken) },
+                                        )
+                                    },
+                                    onError = { err ->
+                                        captureCoordinator.failCapture(
+                                            token = offlineToken,
+                                            errorMessage = err,
+                                            onAnalyzerComplete = { analyzer.completeCapture(analyzerToken) },
+                                        )
+                                    }
+                                )
                             }
-                        )
+                        }
                     }
                 },
                 enabled = isMonitoring && cameraReady && !isCapturing,

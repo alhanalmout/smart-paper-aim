@@ -40,9 +40,11 @@ import com.example.presentation.PresentationContext
 import com.example.ui.solution.ParsedSolution
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -59,12 +61,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 private const val TAG = "SmartPaperVM"
 private const val STOP_TIMEOUT_MS = 5000L
 private const val MAX_CACHED_CONTEXT_PAPERS = 20
+internal const val DEFAULT_CAPTURE_TIMEOUT_MS = 10_000L
+
+internal data class PendingCaptureAttempt(
+    val token: Long,
+    val source: CaptureSource,
+    val analyzerToken: Long? = null,
+)
 
 enum class AppTab(val label: String) {
     MONITOR("Monitor"),
@@ -81,6 +92,9 @@ class SmartPaperViewModel(
     private val appContext: Context,
     val currentUserId: String,
     private val pipelineCoordinator: SmartPaperPipelineCoordinator = SmartPaperPipelineCoordinator(solver = solver),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val captureTimeoutMs: Long = DEFAULT_CAPTURE_TIMEOUT_MS,
 ) : ViewModel() {
 
     constructor(
@@ -146,10 +160,29 @@ class SmartPaperViewModel(
     private val _localSolvedFallbacks = MutableStateFlow<Map<String, PaperCapture>>(emptyMap())
     val localSolvedFallbacks: StateFlow<Map<String, PaperCapture>> = _localSolvedFallbacks.asStateFlow()
 
+    private val captureStateLock = Any()
+    private val captureGeneration = AtomicLong(0L)
+    private val activeCaptureAttempt = AtomicReference<PendingCaptureAttempt?>(null)
+    private val captureWatchdogs = mutableMapOf<Long, Job>()
+    private val captureTimeoutCallbacks = mutableMapOf<Long, () -> Unit>()
+
+    private val solveConcurrencyLock = Any()
     private val presentationContextsByPaperId = LinkedHashMap<String, Map<Int, PresentationContext>>()
+    private val inFlightHashesSet = mutableSetOf<String>()
     private val inFlightHashes = MutableStateFlow<Set<String>>(emptySet())
+    private val inFlightPaperIdsSet = mutableSetOf<String>()
     private val inFlightPaperIds = MutableStateFlow<Set<String>>(emptySet())
+    private var activeSolveCounter = 0
     private val activeSolveJobs = mutableMapOf<String, Job>()
+    @Volatile
+    private var persistedPaperHashes: Set<String> = emptySet()
+    @Volatile
+    private var latestLocalPreferences: LocalAppPreferences = LocalAppPreferences(
+        deviceLabel = "Android Device",
+        activeSessionId = "",
+        preferredLanguage = PreferredLanguage.AUTO,
+        detectionSettings = DetectionSettings()
+    )
     private var autoSessionCreated = false
 
     val localPreferences: StateFlow<LocalAppPreferences> = preferences.preferencesFlow
@@ -208,10 +241,14 @@ class SmartPaperViewModel(
     val papersState: StateFlow<UiState<List<PaperCapture>>> = activeSessionId
         .flatMapLatest { sessionId ->
             if (sessionId.isBlank()) {
+                persistedPaperHashes = emptySet()
                 flowOf<UiState<List<PaperCapture>>>(UiState.Success(emptyList()))
             } else {
                 repository.observeSessionPapers(sessionId, currentUserId)
-                    .map<List<PaperCapture>, UiState<List<PaperCapture>>> { UiState.Success(it) }
+                    .map<List<PaperCapture>, UiState<List<PaperCapture>>> { papers ->
+                        persistedPaperHashes = papers.map { it.imageHash.uppercase() }.toSet()
+                        UiState.Success(papers)
+                    }
                     .catch { error ->
                         val firestoreError = unwrapFirestoreError(error)
                         if (firestoreError == null && error is CancellationException) throw error
@@ -242,6 +279,7 @@ class SmartPaperViewModel(
     init {
         viewModelScope.launch {
             preferences.preferencesFlow.collect { prefs ->
+                latestLocalPreferences = prefs
                 if (_activeSessionId.value.isBlank() && prefs.activeSessionId.isNotBlank()) {
                     _activeSessionId.value = prefs.activeSessionId
                 }
@@ -352,8 +390,128 @@ class SmartPaperViewModel(
         }
     }
 
+    fun isMonitoringActive(): Boolean = _isMonitoring.value
+
+    fun isCaptureBusy(): Boolean = activeCaptureAttempt.get() != null
+
+    fun currentCaptureToken(): Long? = activeCaptureAttempt.get()?.token
+
+    fun currentDetectionSettings(): DetectionSettings = latestLocalPreferences.detectionSettings
+
+    fun currentKnownHashes(): Set<String> {
+        val persistedFromState = (papersState.value as? UiState.Success)?.data
+            ?.map { it.imageHash.uppercase() }
+            ?.toSet()
+            .orEmpty()
+        val active = synchronized(solveConcurrencyLock) { inFlightHashesSet.toSet() }
+        return persistedPaperHashes + persistedFromState + active
+    }
+
+    /**
+     * Atomically starts a token-scoped capture acquisition (shutter / URI decode / validation / handoff).
+     * Returns null if another capture acquisition is currently active.
+     */
+    fun beginCaptureAttempt(
+        source: CaptureSource,
+        analyzerToken: Long? = null,
+        timeoutMs: Long = captureTimeoutMs,
+        onTimeout: () -> Unit = {},
+    ): Long? {
+        val token: Long
+        synchronized(captureStateLock) {
+            if (activeCaptureAttempt.get() != null) {
+                return null
+            }
+            token = captureGeneration.incrementAndGet()
+            activeCaptureAttempt.set(
+                PendingCaptureAttempt(
+                    token = token,
+                    source = source,
+                    analyzerToken = analyzerToken,
+                )
+            )
+            _isCapturingPhoto.value = true
+            captureTimeoutCallbacks[token] = onTimeout
+        }
+
+        val watchdog = viewModelScope.launch {
+            delay(timeoutMs)
+            onCaptureTimeout(token)
+        }
+        synchronized(captureStateLock) {
+            if (activeCaptureAttempt.get()?.token == token) {
+                captureWatchdogs[token] = watchdog
+            } else {
+                watchdog.cancel()
+            }
+        }
+        return token
+    }
+
+    fun isCaptureTokenActive(token: Long): Boolean = activeCaptureAttempt.get()?.token == token
+
+    private fun releaseCaptureAttempt(token: Long): Boolean {
+        synchronized(captureStateLock) {
+            val current = activeCaptureAttempt.get() ?: return false
+            if (current.token != token) return false
+            activeCaptureAttempt.set(null)
+            _isCapturingPhoto.value = false
+            captureWatchdogs.remove(token)?.cancel()
+            captureTimeoutCallbacks.remove(token)
+            return true
+        }
+    }
+
+    fun onCaptureTimeout(token: Long): Boolean {
+        val onTimeoutCallback: (() -> Unit)?
+        synchronized(captureStateLock) {
+            val current = activeCaptureAttempt.get() ?: return false
+            if (current.token != token) return false
+            activeCaptureAttempt.set(null)
+            _isCapturingPhoto.value = false
+            captureWatchdogs.remove(token)?.cancel()
+            onTimeoutCallback = captureTimeoutCallbacks.remove(token)
+        }
+        try {
+            onTimeoutCallback?.invoke()
+        } catch (e: Exception) {
+            Log.w(TAG, "Timeout cleanup callback failed for token=$token", e)
+        }
+        emitMessage("Capture timed out — ready to try again.")
+        return true
+    }
+
+    fun onAnalyzerCaptureTimeout(analyzerToken: Long): Boolean {
+        val matchingToken = activeCaptureAttempt.get()
+            ?.takeIf { it.analyzerToken == analyzerToken }
+            ?.token
+            ?: return false
+        return onCaptureTimeout(matchingToken)
+    }
+
+    fun failCaptureAttempt(token: Long, errorMessage: String): Boolean {
+        val released = releaseCaptureAttempt(token)
+        if (released) {
+            emitMessage(errorMessage)
+        }
+        return released
+    }
+
     fun setBusyCapturing(busy: Boolean) {
-        _isCapturingPhoto.value = busy
+        if (busy) {
+            beginCaptureAttempt(CaptureSource.CAMERA_MANUAL)
+        } else {
+            val current = activeCaptureAttempt.get()
+            if (current != null) {
+                releaseCaptureAttempt(current.token)
+            } else {
+                synchronized(captureStateLock) {
+                    if (activeCaptureAttempt.get() == null) {
+                        _isCapturingPhoto.value = false
+                    }
+                }
+            }
+        }
     }
 
     fun processCapturedBitmap(
@@ -361,112 +519,203 @@ class SmartPaperViewModel(
         source: CaptureSource,
         snapshotHashHex: String? = null,
         snapshotSharpness: Double? = null,
+        captureToken: Long? = null,
         onComplete: () -> Unit = {},
-    ) {
-        viewModelScope.launch {
-            try {
-                val sessionId = _activeSessionId.value
-                if (sessionId.isBlank()) {
-                    emitMessage("Waiting for sync session to initialize. Please try again.")
-                    return@launch
-                }
-
-                val metrics = withContext(Dispatchers.Default) {
-                    if (snapshotHashHex != null && snapshotSharpness != null) {
-                        null
-                    } else {
-                        PaperImageProcessor.analyzeBitmap(bitmap)
-                    }
-                }
-                val hashHex = (snapshotHashHex ?: metrics?.dHashHex ?: "0000000000000000").uppercase()
-                val sharpness = snapshotSharpness ?: metrics?.sharpnessScore ?: 0.0
-
-                // Auto-scans enforce duplicate hash guard; concurrent identical in-flight captures are also skipped.
-                val normalizedHash = hashHex.uppercase()
-                if (normalizedHash in inFlightHashes.value) {
-                    emitMessage("Already solving this paper — please wait.")
-                    return@launch
-                }
-                if (source == CaptureSource.CAMERA_AUTO) {
-                    val threshold = localPreferences.value.detectionSettings.duplicateHammingThreshold
-                    val minDist = PaperImageProcessor.minHammingDistanceToKnown(hashHex, knownHashes.value)
-                    if (minDist != null && minDist <= threshold) {
-                        emitMessage("Skipped duplicate paper (hash distance $minDist).")
-                        return@launch
-                    }
-                }
-
-                val localFileKey = "paper_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
-                val savedPath = withContext(Dispatchers.IO) {
-                    PaperImageProcessor.saveCaptureJpeg(appContext, bitmap, localFileKey)
-                }
-
-                val memberUids = activeSession.value?.memberUids.orEmpty().ifEmpty { listOf(currentUserId) }
-                val deviceLabel = localPreferences.value.deviceLabel
-                val preferredLang = localPreferences.value.preferredLanguage
-
-                inFlightHashes.value = inFlightHashes.value + normalizedHash
-                var handoffToSolve = false
-                try {
-                    val createResult = repository.createPaperCapture(
-                        sessionId = sessionId,
-                        memberUids = memberUids,
-                        deviceLabel = deviceLabel,
-                        imageHashHex = normalizedHash,
-                        source = source,
-                        language = preferredLang,
-                        title = if (source == CaptureSource.PHOTO_PICKER) "Imported worksheet…" else "Captured paper…",
-                        sharpnessScore = sharpness,
-                        localImagePath = savedPath,
-                    )
-
-                    val paperId = createResult.getOrNull()
-                    if (paperId == null) {
-                        emitMessage(createResult.exceptionOrNull()?.localizedMessage ?: "Failed to save capture.")
-                        return@launch
-                    }
-
-                    _selectedPaperId.value = paperId
-                    emitMessage(
-                        when (source) {
-                            CaptureSource.CAMERA_AUTO -> "New paper captured — solving with AI…"
-                            CaptureSource.CAMERA_MANUAL -> "Captured — solving with AI…"
-                            CaptureSource.PHOTO_PICKER -> "Photo imported — solving with AI…"
-                        }
-                    )
-
-                    handoffToSolve = true
-                    solveAndPersistPaper(
-                        sessionId = sessionId,
-                        paperId = paperId,
-                        bitmap = bitmap,
-                        hashHex = normalizedHash,
-                        preferredLang = preferredLang,
-                    )
-                } finally {
-                    if (!handoffToSolve) {
-                        inFlightHashes.value = inFlightHashes.value - normalizedHash
-                    }
-                }
-            } finally {
-                _isCapturingPhoto.value = false
+    ): Job {
+        val effectiveToken: Long = if (captureToken != null) {
+            if (!isCaptureTokenActive(captureToken)) {
+                return Job().apply { complete() }
+            }
+            captureToken
+        } else {
+            beginCaptureAttempt(source) ?: run {
+                emitMessage("Capture already in progress — please wait.")
                 onComplete()
+                return Job().apply { complete() }
+            }
+        }
+
+        return viewModelScope.launch {
+            var completed = false
+            try {
+                acquireAndHandoffBitmap(
+                    bitmap = bitmap,
+                    source = source,
+                    snapshotHashHex = snapshotHashHex,
+                    snapshotSharpness = snapshotSharpness,
+                    captureToken = effectiveToken,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Capture processing failed before handoff", e)
+                emitMessage(e.localizedMessage ?: "Failed to process captured image.")
+            } finally {
+                if (releaseCaptureAttempt(effectiveToken)) {
+                    completed = true
+                }
+                if (completed || captureToken == null) {
+                    onComplete()
+                }
+            }
+        }
+    }
+
+    private suspend fun acquireAndHandoffBitmap(
+        bitmap: Bitmap,
+        source: CaptureSource,
+        snapshotHashHex: String?,
+        snapshotSharpness: Double?,
+        captureToken: Long,
+    ) {
+        if (!isCaptureTokenActive(captureToken)) return
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            emitMessage("Captured image is invalid or recycled.")
+            return
+        }
+        val sessionId = _activeSessionId.value
+        if (sessionId.isBlank()) {
+            emitMessage("Waiting for sync session to initialize. Please try again.")
+            return
+        }
+
+        val metrics = withContext(defaultDispatcher) {
+            if (snapshotHashHex != null && snapshotSharpness != null) {
+                null
+            } else {
+                PaperImageProcessor.analyzeBitmap(bitmap)
+            }
+        }
+        if (!isCaptureTokenActive(captureToken)) return
+
+        val hashHex = (snapshotHashHex ?: metrics?.dHashHex ?: "0000000000000000").uppercase()
+        val sharpness = snapshotSharpness ?: metrics?.sharpnessScore ?: 0.0
+        val normalizedHash = hashHex.uppercase()
+
+        if (source == CaptureSource.CAMERA_AUTO) {
+            val threshold = latestLocalPreferences.detectionSettings.duplicateHammingThreshold
+            val minDist = PaperImageProcessor.minHammingDistanceToKnown(normalizedHash, currentKnownHashes())
+            if (minDist != null && minDist <= threshold) {
+                emitMessage("Skipped duplicate paper (hash distance $minDist).")
+                return
+            }
+        }
+
+        if (!tryReserveInFlightHash(normalizedHash)) {
+            emitMessage("Already solving this paper — please wait.")
+            return
+        }
+
+        var handoffSucceeded = false
+        try {
+            if (!isCaptureTokenActive(captureToken)) return
+
+            val localFileKey = "paper_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+            val savedPath = withContext(ioDispatcher) {
+                PaperImageProcessor.saveCaptureJpeg(appContext, bitmap, localFileKey)
+            }
+            if (!isCaptureTokenActive(captureToken)) return
+
+            val memberUids = activeSession.value?.memberUids.orEmpty().ifEmpty { listOf(currentUserId) }
+            val deviceLabel = latestLocalPreferences.deviceLabel
+            val preferredLang = latestLocalPreferences.preferredLanguage
+
+            val createResult = repository.createPaperCapture(
+                sessionId = sessionId,
+                memberUids = memberUids,
+                deviceLabel = deviceLabel,
+                imageHashHex = normalizedHash,
+                source = source,
+                language = preferredLang,
+                title = if (source == CaptureSource.PHOTO_PICKER) "Imported worksheet…" else "Captured paper…",
+                sharpnessScore = sharpness,
+                localImagePath = savedPath,
+            )
+
+            val paperId = createResult.getOrNull()
+            if (paperId == null) {
+                emitMessage(createResult.exceptionOrNull()?.localizedMessage ?: "Failed to save capture.")
+                return
+            }
+
+            _selectedPaperId.value = paperId
+            emitMessage(
+                when (source) {
+                    CaptureSource.CAMERA_AUTO -> "New paper captured — solving with AI…"
+                    CaptureSource.CAMERA_MANUAL -> "Captured — solving with AI…"
+                    CaptureSource.PHOTO_PICKER -> "Photo imported — solving with AI…"
+                }
+            )
+
+            var solveEntered = false
+            val solveJob = viewModelScope.launch {
+                solveEntered = true
+                solveAndPersistPaperInternal(
+                    sessionId = sessionId,
+                    paperId = paperId,
+                    bitmap = bitmap,
+                    hashHex = normalizedHash,
+                    preferredLang = preferredLang,
+                    hashPreReserved = true,
+                )
+            }
+            solveJob.invokeOnCompletion { err ->
+                if (err != null && !solveEntered) {
+                    releaseInFlightHash(normalizedHash)
+                }
+            }
+            handoffSucceeded = true
+        } finally {
+            if (!handoffSucceeded) {
+                releaseInFlightHash(normalizedHash)
             }
         }
     }
 
     fun importPhotoFromUri(uri: Uri) {
-        viewModelScope.launch {
-            _isCapturingPhoto.value = true
-            val bitmap = withContext(Dispatchers.IO) {
-                PaperImageProcessor.decodeUriToScaledBitmap(appContext, uri)
+        importPhotoFromUri(uri) { ctx, targetUri ->
+            PaperImageProcessor.decodeUriToScaledBitmap(ctx, targetUri)
+        }
+    }
+
+    internal fun importPhotoFromUri(
+        uri: Uri,
+        uriDecoder: suspend (Context, Uri) -> Bitmap? = { ctx, targetUri ->
+            PaperImageProcessor.decodeUriToScaledBitmap(ctx, targetUri)
+        },
+    ): Job {
+        val token = beginCaptureAttempt(CaptureSource.PHOTO_PICKER)
+        if (token == null) {
+            emitMessage("Capture already in progress — please wait.")
+            return Job().apply { complete() }
+        }
+        return viewModelScope.launch {
+            try {
+                val bitmap = withContext(ioDispatcher) {
+                    uriDecoder(appContext, uri)
+                }
+                if (!isCaptureTokenActive(token)) {
+                    return@launch
+                }
+                if (bitmap == null) {
+                    emitMessage("Could not open the selected image.")
+                    return@launch
+                }
+                acquireAndHandoffBitmap(
+                    bitmap = bitmap,
+                    source = CaptureSource.PHOTO_PICKER,
+                    snapshotHashHex = null,
+                    snapshotSharpness = null,
+                    captureToken = token,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Photo Picker URI import failed", e)
+                emitMessage(e.localizedMessage ?: "Could not open the selected image.")
+            } finally {
+                releaseCaptureAttempt(token)
             }
-            if (bitmap == null) {
-                _isCapturingPhoto.value = false
-                emitMessage("Could not open the selected image.")
-                return@launch
-            }
-            processCapturedBitmap(bitmap, CaptureSource.PHOTO_PICKER)
         }
     }
 
@@ -538,6 +787,24 @@ class SmartPaperViewModel(
         )
     }
 
+    private fun tryReserveInFlightHash(normalizedHash: String): Boolean {
+        synchronized(solveConcurrencyLock) {
+            if (!inFlightHashesSet.add(normalizedHash)) {
+                return false
+            }
+            inFlightHashes.value = inFlightHashesSet.toSet()
+            return true
+        }
+    }
+
+    private fun releaseInFlightHash(normalizedHash: String) {
+        synchronized(solveConcurrencyLock) {
+            if (inFlightHashesSet.remove(normalizedHash)) {
+                inFlightHashes.value = inFlightHashesSet.toSet()
+            }
+        }
+    }
+
     internal suspend fun solveAndPersistPaper(
         sessionId: String,
         paperId: String,
@@ -545,21 +812,50 @@ class SmartPaperViewModel(
         hashHex: String,
         preferredLang: PreferredLanguage,
     ) {
+        solveAndPersistPaperInternal(
+            sessionId = sessionId,
+            paperId = paperId,
+            bitmap = bitmap,
+            hashHex = hashHex,
+            preferredLang = preferredLang,
+            hashPreReserved = false,
+        )
+    }
+
+    private suspend fun solveAndPersistPaperInternal(
+        sessionId: String,
+        paperId: String,
+        bitmap: Bitmap,
+        hashHex: String,
+        preferredLang: PreferredLanguage,
+        hashPreReserved: Boolean,
+    ) {
         val normalizedHash = hashHex.uppercase()
-        if (paperId in inFlightPaperIds.value) {
+        val currentJob = coroutineContext[Job]
+        val reserved = synchronized(solveConcurrencyLock) {
+            if (paperId in inFlightPaperIdsSet) {
+                false
+            } else {
+                inFlightPaperIdsSet.add(paperId)
+                inFlightPaperIds.value = inFlightPaperIdsSet.toSet()
+                inFlightHashesSet.add(normalizedHash)
+                inFlightHashes.value = inFlightHashesSet.toSet()
+                activeSolveCounter += 1
+                _activeSolvingCount.value = activeSolveCounter
+                _solvingProgress.value = "Sending image to Gemini…"
+                if (currentJob != null) {
+                    activeSolveJobs[paperId] = currentJob
+                }
+                true
+            }
+        }
+        if (!reserved) {
+            if (hashPreReserved) {
+                releaseInFlightHash(normalizedHash)
+            }
             emitMessage("Already solving this paper — please wait.")
             return
         }
-        inFlightPaperIds.value = inFlightPaperIds.value + paperId
-        inFlightHashes.value = inFlightHashes.value + normalizedHash
-        val currentJob = coroutineContext[Job]
-        if (currentJob != null) {
-            synchronized(activeSolveJobs) {
-                activeSolveJobs[paperId] = currentJob
-            }
-        }
-        _activeSolvingCount.value += 1
-        _solvingProgress.value = "Sending image to Gemini…"
         val solveStartNs = System.nanoTime()
         var terminalTraceReceived = false
         var lastCoordinatorTrace: PipelineTrace? = null
@@ -683,17 +979,22 @@ class SmartPaperViewModel(
             // Do not write a partial SOLVED status when cancelled mid-flight
             throw e
         } finally {
-            synchronized(activeSolveJobs) {
+            synchronized(solveConcurrencyLock) {
                 if (activeSolveJobs[paperId] === currentJob) {
                     activeSolveJobs.remove(paperId)
                 }
+                activeSolveCounter = (activeSolveCounter - 1).coerceAtLeast(0)
+                _activeSolvingCount.value = activeSolveCounter
+                if (activeSolveCounter == 0) {
+                    _solvingProgress.value = null
+                }
+                if (inFlightPaperIdsSet.remove(paperId)) {
+                    inFlightPaperIds.value = inFlightPaperIdsSet.toSet()
+                }
+                if (inFlightHashesSet.remove(normalizedHash)) {
+                    inFlightHashes.value = inFlightHashesSet.toSet()
+                }
             }
-            _activeSolvingCount.value = (_activeSolvingCount.value - 1).coerceAtLeast(0)
-            if (_activeSolvingCount.value == 0) {
-                _solvingProgress.value = null
-            }
-            inFlightPaperIds.value = inFlightPaperIds.value - paperId
-            inFlightHashes.value = inFlightHashes.value - normalizedHash
         }
     }
 

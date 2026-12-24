@@ -95,12 +95,15 @@ data class PipelineTrace(
     val presentationProfileIds: List<String> = emptyList(),
     val presentationIntegrityAllValid: Boolean = true,
     val fallbackUsedCount: Int = 0,
+    val modelFailoverCount: Int = 0,
+    val finalModelUsed: String = "none",
     val failedStage: PipelineStage? = null,
     val failureReasonSafe: String = "",
     val geminiCallCount: Int = 0,
     val parseCount: Int = 0,
     val guidedPassExecuted: Boolean = false,
     val guidedPassTriggerReason: String = "",
+    val compactSchemaFallbackUsed: Boolean = false,
     val totalDurationMs: Long = 0L,
 ) {
     fun countStageExecutions(stage: PipelineStage, questionIndex: Int? = null): Int =
@@ -117,6 +120,10 @@ data class PipelineTrace(
      * and diagnostics display without duplicating solution text, images, or private reasoning.
      */
     fun toSafeSummaryJson(maxBytes: Int = 1_200): String {
+        val safeModel = sanitizeModelForSummary(finalModelUsed)
+        val safeFailureToken = failureReasonSafe.trim().takeIf {
+            SAFE_SUMMARY_TOKEN_REGEX.matches(it)
+        }.orEmpty()
         val obj = JSONObject().apply {
             put("traceId", traceId.take(24))
             put("stages", JSONArray(stages.map { "${it.stage.key}:${it.status.key}" }.distinct()))
@@ -129,7 +136,11 @@ data class PipelineTrace(
             put("profiles", JSONArray(presentationProfileIds.distinct().take(8)))
             put("integrityOk", presentationIntegrityAllValid)
             put("fallbacks", fallbackUsedCount)
+            put("modelFailovers", modelFailoverCount.coerceAtLeast(0))
+            if (compactSchemaFallbackUsed) put("compactFallback", true)
+            if (safeModel != "none") put("finalModel", safeModel)
             if (failedStage != null) put("failedStage", failedStage.key)
+            if (safeFailureToken.isNotEmpty()) put("failureReason", safeFailureToken)
             put("geminiCalls", geminiCallCount)
             put("parses", parseCount)
             put("guidedPass", guidedPassExecuted)
@@ -143,10 +154,24 @@ data class PipelineTrace(
             put("verStatuses", JSONArray(verificationStatuses.take(8)))
             put("corrApplied", correctionAppliedCount)
             put("integrityOk", presentationIntegrityAllValid)
+            put("modelFailovers", modelFailoverCount.coerceAtLeast(0))
+            if (safeModel != "none") put("finalModel", safeModel)
             if (failedStage != null) put("failedStage", failedStage.key)
+            if (safeFailureToken.isNotEmpty()) put("failureReason", safeFailureToken)
             put("geminiCalls", geminiCallCount)
             put("durationMs", totalDurationMs)
         }.toString()
+    }
+
+    private companion object {
+        val SAFE_SUMMARY_TOKEN_REGEX = Regex("^[A-Za-z0-9_]{1,40}$")
+
+        fun sanitizeModelForSummary(raw: String): String = when (raw.trim()) {
+            "gemini-4-hydrogen" -> "gemini-4-hydrogen"
+            "gemini-3.5-flash-lite" -> "gemini-3.5-flash-lite"
+            "none", "" -> "none"
+            else -> "unknown_model"
+        }
     }
 }
 

@@ -104,20 +104,38 @@ object PresentationSupport {
         }
 
         val isHeuristicOnly = highestReliability != null && !highestReliability.isIndependent
+        val usedCompactFallback = effectiveReport?.evidenceList?.any {
+            it.evidenceId == "ev_visual_compact_fallback"
+        } == true || effectiveReport?.limitations?.any {
+            it.contains("compact", ignoreCase = true) && it.contains("schema", ignoreCase = true)
+        } == true
+        val compactFallbackLimitation =
+            "Compact compatibility schema fallback was used; structured blocks, visual extraction, and domain verification payloads were omitted."
 
         return PresentationVerificationSummary(
             overallStatus = status,
-            canClaimIndependentlyVerified = effectiveReport?.canClaimIndependentlyVerified == true && !visualSevere,
+            canClaimIndependentlyVerified = effectiveReport?.canClaimIndependentlyVerified == true &&
+                !visualSevere &&
+                !usedCompactFallback,
             isVisualAccuracyIndependentlyVerified = false,
             statusLabel = statusLabel,
             statusExplanation = effectiveReport?.statusReason
-                ?: if (visualSevere) "Visual extraction contains severe uncertainty or unreadable regions." else "No automated verification report attached.",
+                ?: if (visualSevere) {
+                    "Visual extraction contains severe uncertainty or unreadable regions."
+                } else if (usedCompactFallback) {
+                    compactFallbackLimitation
+                } else {
+                    "No automated verification report attached."
+                },
             verifiedScope = effectiveReport?.verifiedScope.orEmpty(),
             unverifiedScope = effectiveReport?.unverifiedScope.orEmpty(),
             invalidFindings = effectiveReport?.invalidFindings.orEmpty(),
             missingDataFindings = effectiveReport?.missingDataFindings.orEmpty(),
             limitations = buildList {
                 addAll(effectiveReport?.limitations.orEmpty())
+                if (usedCompactFallback) {
+                    add(compactFallbackLimitation)
+                }
                 if (isHeuristicOnly) {
                     add("Heuristic or structural checks alone do not prove independent correctness.")
                 }
@@ -131,6 +149,7 @@ object PresentationSupport {
             correctionStoppedReason = correctionHistory?.stoppedReason.orEmpty(),
             highestReliability = highestReliability,
             isHeuristicOnly = isHeuristicOnly,
+            compactSchemaFallbackUsed = usedCompactFallback,
         )
     }
 

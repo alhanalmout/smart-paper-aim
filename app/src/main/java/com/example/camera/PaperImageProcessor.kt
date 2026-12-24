@@ -125,6 +125,9 @@ object PaperImageProcessor {
      * Analyzes an upright Bitmap directly (used for Photo Picker imports, preparation, & unit tests).
      */
     fun analyzeBitmap(bitmap: Bitmap): FrameAnalysisMetrics {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            throw IllegalStateException("Bitmap is recycled or invalid (${bitmap.width}x${bitmap.height}).")
+        }
         val scale = ANALYSIS_MAX_DIM.toFloat() / max(bitmap.width, bitmap.height).coerceAtLeast(1)
         val dstW = (bitmap.width * scale).toInt().coerceAtLeast(32)
         val dstH = (bitmap.height * scale).toInt().coerceAtLeast(32)
@@ -363,6 +366,9 @@ object PaperImageProcessor {
         exifOrientationApplied: Int = ExifInterface.ORIENTATION_NORMAL,
         enableSafeAdaptiveCrop: Boolean = true,
     ): PreparedPaperImage {
+        if (uprightBitmap.isRecycled || uprightBitmap.width <= 0 || uprightBitmap.height <= 0) {
+            throw IllegalStateException("Bitmap is recycled or invalid (${uprightBitmap.width}x${uprightBitmap.height}).")
+        }
         val originalNormalized = scaleDownPreservingReference(uprightBitmap, MAX_OUTPUT_DIMENSION)
         val metrics = analyzeBitmap(originalNormalized)
         val quality = assessImageQuality(originalNormalized, metrics)

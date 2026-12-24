@@ -192,13 +192,15 @@ fun McqBlockView(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (block.question.isNotBlank()) {
-                Text(
+                SafeMathText(
                     text = block.question,
                     style = MaterialTheme.typography.bodyLarge.copy(
                         fontFamily = textFont,
                         fontWeight = FontWeight.Medium,
                     ),
                     color = colorScheme.onSurface,
+                    direction = block.direction,
+                    enableMarkdown = true,
                 )
             }
             block.options.forEach { option ->
@@ -239,13 +241,15 @@ fun McqBlockView(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
-                    Text(
+                    SafeMathText(
                         text = option.text,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontFamily = textFont,
                             fontWeight = if (option.isCorrect) FontWeight.SemiBold else FontWeight.Normal,
                         ),
                         color = textColor,
+                        direction = block.direction,
+                        enableMarkdown = true,
                         modifier = Modifier.weight(1f),
                     )
                     if (option.isCorrect) {
@@ -273,16 +277,17 @@ fun McqBlockView(
                             style = MaterialTheme.typography.labelSmall,
                             color = colorScheme.onSurfaceVariant,
                         )
-                        SelectionContainer {
-                            Text(
-                                text = block.explanation,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = textFont,
-                                    lineHeight = 19.sp,
-                                ),
-                                color = colorScheme.onSurface,
-                            )
-                        }
+                        SafeMathText(
+                            text = block.explanation,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = textFont,
+                                lineHeight = 19.sp,
+                            ),
+                            color = colorScheme.onSurface,
+                            direction = block.direction,
+                            enableMarkdown = true,
+                            selectable = true,
+                        )
                     }
                 }
             }

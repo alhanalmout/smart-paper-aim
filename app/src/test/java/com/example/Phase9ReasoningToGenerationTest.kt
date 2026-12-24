@@ -486,4 +486,55 @@ class Phase9ReasoningToGenerationTest {
         assertEquals("Hiding internal state behind a public interface.", result.questionResults[1].question.finalAnswer)
         assertTrue(result.questionResults.all { it.presentationPlan.integrityReport.isValid })
     }
+
+    @Test
+    fun test08_guidedPassChangingQuestionAndDomain_reOrchestratesDeterministicallyWithZeroExtraGeminiCalls() = runTest {
+        var verifiedDomain: AcademicDomain? = null
+        val draftPaper = Phase9Fixtures.paperOf(
+            subject = "Mathematics",
+            questionType = "mathematics",
+            questionText = "Evaluate 12 * 8 + 4.",
+            finalAnswer = "100",
+            steps = listOf("Draft: 12 * 8 + 4 = 100"),
+        )
+        val guidedChangedToPython = Phase9Fixtures.paperOf(
+            subject = "Computer Science",
+            questionType = "programming",
+            questionText = "Write a Python function add(a, b) that returns a + b.",
+            finalAnswer = "def add(a, b): return a + b",
+            steps = listOf("Define add(a, b) returning the sum of a and b."),
+            blocksJson = """[{"type":"code","language":"python","title":"add function","code":"def add(a, b):\n    return a + b"}]""",
+        )
+
+        val gateway = CapturingGuidedGateway(
+            onExtract = { Result.success(draftPaper) },
+            onGuided = { Result.success(guidedChangedToPython) },
+        )
+        val verRegistry = DefaultDomainVerifierRegistryFactory.createDefault().apply {
+            register(observerVerifier { ctx ->
+                verifiedDomain = ctx.understanding.primaryDomain
+            })
+        }
+
+        val result = SmartPaperPipelineCoordinator(
+            solver = gateway,
+            verificationCoordinator = VerificationCoordinator(
+                engine = UniversalVerificationEngine(verifierRegistry = verRegistry),
+                correctionEngine = BoundedSelfCorrectionEngine(),
+            ),
+        ).execute(Phase9Fixtures.tinyBitmap(), PreferredLanguage.ENGLISH).getOrThrow()
+
+        assertEquals(1, gateway.extractCalls.get())
+        assertEquals(1, gateway.guidedCalls.get())
+        assertEquals(2, result.trace.geminiCallCount)
+        assertTrue(result.trace.guidedPassExecuted)
+
+        val reOrchRecords = result.trace.stages.filter {
+            it.stage == PipelineStage.AUTONOMOUS_ORCHESTRATION &&
+                it.reason.contains("reorchestrated_after_guided")
+        }
+        assertEquals(1, reOrchRecords.size)
+        assertEquals(AcademicDomain.PYTHON, verifiedDomain)
+        assertEquals(listOf(AcademicDomain.PYTHON.key), result.trace.primaryDomains)
+    }
 }

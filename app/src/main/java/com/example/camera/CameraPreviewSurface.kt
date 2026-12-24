@@ -23,18 +23,21 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "CameraPreviewSurface"
 
 class CameraController {
+    @Volatile
     internal var imageCapture: ImageCapture? = null
+    private val executorLock = Any()
     private var cameraExecutor = Executors.newSingleThreadExecutor()
 
-    fun ensureExecutor(): java.util.concurrent.ExecutorService {
+    fun ensureExecutor(): java.util.concurrent.ExecutorService = synchronized(executorLock) {
         if (cameraExecutor.isShutdown || cameraExecutor.isTerminated) {
             cameraExecutor = Executors.newSingleThreadExecutor()
         }
-        return cameraExecutor
+        cameraExecutor
     }
 
     fun capturePhoto(
@@ -46,40 +49,55 @@ class CameraController {
             onError("Camera is not ready yet.")
             return
         }
+        val terminalDelivered = AtomicBoolean(false)
+        fun deliverErrorOnce(message: String) {
+            if (terminalDelivered.compareAndSet(false, true)) {
+                onError(message)
+            }
+        }
         try {
             capture.takePicture(
                 ensureExecutor(),
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
-                        try {
-                            val bitmap = PaperImageProcessor.imageProxyToUprightBitmap(image)
-                            if (bitmap != null) {
-                                onCaptured(bitmap)
-                            } else {
-                                onError("Could not decode camera image.")
-                            }
+                        val bitmap: Bitmap? = try {
+                            PaperImageProcessor.imageProxyToUprightBitmap(image)
                         } catch (e: Exception) {
                             Log.e(TAG, "Failed processing captured image", e)
-                            onError(e.localizedMessage ?: "Failed processing captured image.")
+                            deliverErrorOnce(e.localizedMessage ?: "Failed processing captured image.")
+                            return
                         } finally {
                             image.close()
+                        }
+                        if (bitmap != null) {
+                            if (terminalDelivered.compareAndSet(false, true)) {
+                                try {
+                                    onCaptured(bitmap)
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Capture consumer failed", e)
+                                }
+                            }
+                        } else {
+                            deliverErrorOnce("Could not decode camera image.")
                         }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
                         Log.e(TAG, "Image capture failed", exception)
-                        onError(exception.localizedMessage ?: "Capture failed.")
+                        deliverErrorOnce(exception.localizedMessage ?: "Capture failed.")
                     }
                 }
             )
         } catch (e: Exception) {
             Log.e(TAG, "Unexpected capture error", e)
-            onError(e.localizedMessage ?: "Capture failed.")
+            deliverErrorOnce(e.localizedMessage ?: "Capture failed.")
         }
     }
 
     internal fun shutdown() {
-        cameraExecutor.shutdownNow()
+        synchronized(executorLock) {
+            cameraExecutor.shutdownNow()
+        }
     }
 }
 

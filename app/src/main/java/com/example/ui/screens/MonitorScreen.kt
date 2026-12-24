@@ -158,43 +158,45 @@ fun MonitorScreen(
     val latestPapers = (papersState as? UiState.Success)?.data.orEmpty()
     val latestPaper = latestPapers.firstOrNull()
 
-    // Keep references fresh for CameraX background analyzer thread without recreating the analyzer.
-    val settingsRef = remember { mutableStateOf(prefs.detectionSettings) }
-    val hashesRef = remember { mutableStateOf(knownHashes) }
-    val monitoringRef = remember { mutableStateOf(isMonitoring) }
-    val capturingRef = remember { mutableStateOf(isCapturing) }
-    settingsRef.value = prefs.detectionSettings
-    hashesRef.value = knownHashes
-    monitoringRef.value = isMonitoring
-    capturingRef.value = isCapturing
-
-    val analyzer = remember(controller) {
+    // Analyzer reads ViewModel atomic/volatile state directly (independent of Compose recomposition).
+    val analyzer = remember(controller, viewModel) {
         lateinit var instance: PaperAnalyzer
         instance = PaperAnalyzer(
-            settingsProvider = { settingsRef.value },
-            knownHashesProvider = { hashesRef.value },
-            isMonitoringProvider = { monitoringRef.value },
-            isBusyCapturingProvider = { capturingRef.value },
+            settingsProvider = { viewModel.currentDetectionSettings() },
+            knownHashesProvider = { viewModel.currentKnownHashes() },
+            isMonitoringProvider = { viewModel.isMonitoringActive() },
+            isBusyCapturingProvider = { viewModel.isCaptureBusy() },
             onStatusUpdate = { snap -> viewModel.onDetectionUpdate(snap) },
-            onAutoCaptureTriggered = { snap ->
-                viewModel.setBusyCapturing(true)
-                controller.capturePhoto(
-                    onCaptured = { bitmap ->
-                        viewModel.processCapturedBitmap(
-                            bitmap = bitmap,
-                            source = CaptureSource.CAMERA_AUTO,
-                            snapshotHashHex = snap.currentHashHex,
-                            snapshotSharpness = snap.sharpnessScore,
-                            onComplete = { instance.notifyCaptureFinished() }
-                        )
-                    },
-                    onError = { err ->
-                        viewModel.setBusyCapturing(false)
-                        instance.notifyCaptureFinished()
-                        viewModel.emitMessage(err)
-                    }
+            onAutoCaptureTriggeredWithToken = { snap, analyzerToken ->
+                val vmToken = viewModel.beginCaptureAttempt(
+                    source = CaptureSource.CAMERA_AUTO,
+                    analyzerToken = analyzerToken,
+                    onTimeout = { instance.completeCapture(analyzerToken) },
                 )
-            }
+                if (vmToken == null) {
+                    instance.completeCapture(analyzerToken)
+                } else {
+                    controller.capturePhoto(
+                        onCaptured = { bitmap ->
+                            viewModel.processCapturedBitmap(
+                                bitmap = bitmap,
+                                source = CaptureSource.CAMERA_AUTO,
+                                snapshotHashHex = snap.currentHashHex,
+                                snapshotSharpness = snap.sharpnessScore,
+                                captureToken = vmToken,
+                                onComplete = { instance.completeCapture(analyzerToken) },
+                            )
+                        },
+                        onError = { err ->
+                            instance.completeCapture(analyzerToken)
+                            viewModel.failCaptureAttempt(vmToken, err)
+                        }
+                    )
+                }
+            },
+            onPendingCaptureTimedOut = { timedOutAnalyzerToken ->
+                viewModel.onAnalyzerCaptureTimeout(timedOutAnalyzerToken)
+            },
         )
         instance
     }
@@ -211,21 +213,33 @@ fun MonitorScreen(
     val triggerManualCapture = {
         if (!isMonitoring || !cameraReady) {
             viewModel.emitMessage("Start monitoring first to capture from the live camera.")
-        } else if (!isCapturing) {
-            viewModel.setBusyCapturing(true)
-            controller.capturePhoto(
-                onCaptured = { bitmap ->
-                    viewModel.processCapturedBitmap(
-                        bitmap = bitmap,
-                        source = CaptureSource.CAMERA_MANUAL,
-                        onComplete = { analyzer.notifyCaptureFinished() }
+        } else if (!viewModel.isCaptureBusy()) {
+            val analyzerToken = analyzer.tryBeginCapture()
+            if (analyzerToken != null) {
+                val vmToken = viewModel.beginCaptureAttempt(
+                    source = CaptureSource.CAMERA_MANUAL,
+                    analyzerToken = analyzerToken,
+                    onTimeout = { analyzer.completeCapture(analyzerToken) },
+                )
+                if (vmToken == null) {
+                    analyzer.completeCapture(analyzerToken)
+                } else {
+                    controller.capturePhoto(
+                        onCaptured = { bitmap ->
+                            viewModel.processCapturedBitmap(
+                                bitmap = bitmap,
+                                source = CaptureSource.CAMERA_MANUAL,
+                                captureToken = vmToken,
+                                onComplete = { analyzer.completeCapture(analyzerToken) },
+                            )
+                        },
+                        onError = { err ->
+                            analyzer.completeCapture(analyzerToken)
+                            viewModel.failCaptureAttempt(vmToken, err)
+                        }
                     )
-                },
-                onError = { err ->
-                    viewModel.setBusyCapturing(false)
-                    viewModel.emitMessage(err)
                 }
-            )
+            }
         }
     }
 

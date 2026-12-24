@@ -149,6 +149,8 @@ class DiagnosticsHelperTest {
             stages = listOf(
                 PipelineStageRecord(PipelineStage.INITIAL_EXTRACTION, PipelineStageStatus.EXECUTED, durationMs = 123L),
             ),
+            modelFailoverCount = 1,
+            finalModelUsed = "gemini-3.5-flash-lite;bob@corp.com/AIza",
             primaryDomains = listOf("mathematics", "SECRET_EMAIL=alice@secret.org", "Solve 2x+5=17"),
             toolIdsUsed = listOf(ToolIds.NUMERICAL_COMPUTATION, "AIzaSyFAKEKEY1234567890"),
             verificationStatuses = listOf("verified", "eyJhbGciOiJIUzI1NiJ9.payload.sig"),
@@ -168,6 +170,8 @@ class DiagnosticsHelperTest {
         assertEquals("omitted", summary.traceId)
         assertEquals("unknown_stage", summary.failedStage)
         assertEquals("unexpected_error", summary.failureCategory)
+        assertEquals("unknown_model", summary.finalModelUsed)
+        assertEquals(1, summary.modelFailoverCount)
         assertTrue(summary.primaryDomains.contains("mathematics"))
         assertTrue(summary.primaryDomains.contains("unknown_domain"))
         assertTrue(summary.toolIdsUsed.contains(ToolIds.NUMERICAL_COMPUTATION))
@@ -190,5 +194,33 @@ class DiagnosticsHelperTest {
         for (secret in forbidden) {
             assertFalse("Report leaked forbidden token: $secret\n$report", report.contains(secret))
         }
+    }
+
+    @Test
+    fun buildLastSolveSummary_preservesAllowedModelNamesAndSeparatesFailoversFromPresentationFallbacks() {
+        val trace = PipelineTrace(
+            traceId = "sp_cafe1234",
+            stages = listOf(
+                PipelineStageRecord(PipelineStage.INITIAL_EXTRACTION, PipelineStageStatus.EXECUTED, durationMs = 240L),
+                PipelineStageRecord(PipelineStage.GUIDED_SOLUTION_GENERATION, PipelineStageStatus.SKIPPED, durationMs = 0L),
+                PipelineStageRecord(PipelineStage.RESULTS_HANDOFF, PipelineStageStatus.EXECUTED, durationMs = 5L),
+                PipelineStageRecord(PipelineStage.HISTORY_PERSISTENCE, PipelineStageStatus.EXECUTED, durationMs = 30L),
+            ),
+            fallbackUsedCount = 2,
+            modelFailoverCount = 1,
+            finalModelUsed = DiagnosticsHelper.FALLBACK_MODEL_NAME,
+            geminiCallCount = 1,
+            guidedPassTriggerReason = "direct_single_pass_sufficient",
+            totalDurationMs = 310L,
+        )
+        val summary = DiagnosticsHelper.buildLastSolveSummary(trace)
+        assertEquals(2, summary.fallbackUsedCount)
+        assertEquals(1, summary.modelFailoverCount)
+        assertEquals(DiagnosticsHelper.FALLBACK_MODEL_NAME, summary.finalModelUsed)
+
+        val report = DiagnosticsHelper.formatDiagnosticTimingReport(summary, "1.2.3", 5, 31)
+        assertTrue(report.contains("Presentation Fallbacks: 2"))
+        assertTrue(report.contains("Model Failovers: 1"))
+        assertTrue(report.contains("Final Model: ${DiagnosticsHelper.FALLBACK_MODEL_NAME}"))
     }
 }

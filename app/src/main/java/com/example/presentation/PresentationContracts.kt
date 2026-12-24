@@ -173,6 +173,7 @@ data class PresentationVerificationSummary(
     val correctionStoppedReason: String = "",
     val highestReliability: EvidenceReliability? = null,
     val isHeuristicOnly: Boolean = false,
+    val compactSchemaFallbackUsed: Boolean = false,
 )
 
 /**

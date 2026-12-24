@@ -732,4 +732,115 @@ class VisualUnderstandingTest {
         assertEquals("Q3", outcome.result.questions[2].number)
         assertEquals("Q3", outcome.visualValidations[2].tables.single().linkedQuestionNumber)
     }
+
+    @Test
+    fun nonTableVisualElements_validateChartsDiagramsCodeTablesAndReferences() {
+        // 1. Readable chart dropped -> REQUIRES_CORRECTION
+        val droppedChartJson = JSONObject("""
+            {
+              "overallUncertainty": "clear",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "chart", "confidence": "clear", "label": "Bar Chart A" }
+              ]
+            }
+        """.trimIndent())
+        val plainQ = SolvedQuestion(
+            number = "Q1",
+            questionText = "Read Bar Chart A.",
+            finalAnswer = "42",
+            steps = listOf("Read the value."),
+        )
+        assertEquals(
+            VisualValidationStatus.REQUIRES_CORRECTION,
+            VisualUnderstandingValidator.validateQuestion(plainQ, droppedChartJson).status,
+        )
+
+        // 2. Cropped chart acknowledged -> VERIFIED_WITH_UNCERTAINTY; unacknowledged -> REQUIRES_CORRECTION
+        val croppedChartJson = JSONObject("""
+            {
+              "overallUncertainty": "cropped_incomplete",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "chart", "confidence": "cropped_incomplete", "label": "Line Plot" }
+              ]
+            }
+        """.trimIndent())
+        assertEquals(
+            VisualValidationStatus.REQUIRES_CORRECTION,
+            VisualUnderstandingValidator.validateQuestion(plainQ, croppedChartJson).status,
+        )
+        val acknowledgedChartQ = plainQ.copy(confidenceNote = "Line Plot is cropped on the right edge.")
+        assertEquals(
+            VisualValidationStatus.VERIFIED_WITH_UNCERTAINTY,
+            VisualUnderstandingValidator.validateQuestion(acknowledgedChartQ, croppedChartJson).status,
+        )
+
+        // 3. Unacknowledged unreadable diagram -> REQUIRES_CORRECTION
+        val unreadableDiagramJson = JSONObject("""
+            {
+              "overallUncertainty": "unreadable",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "diagram", "confidence": "unreadable", "label": "Pulley Schematic" }
+              ]
+            }
+        """.trimIndent())
+        assertEquals(
+            VisualValidationStatus.REQUIRES_CORRECTION,
+            VisualUnderstandingValidator.validateQuestion(plainQ, unreadableDiagramJson).status,
+        )
+
+        // 4. Referenced diagram omitted from solution text -> uncertaintyWarnings non-empty
+        val omittedRefDiagramJson = JSONObject("""
+            {
+              "overallUncertainty": "clear",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "question_text", "confidence": "clear", "label": "Q1", "referencedElementLabels": ["Thermistor Bridge"] },
+                { "readingOrder": 2, "kind": "diagram", "confidence": "clear", "label": "Thermistor Bridge", "note": "Wheatstone resistor layout" }
+              ]
+            }
+        """.trimIndent())
+        val omittedDiagramRes = VisualUnderstandingValidator.validateQuestion(plainQ, omittedRefDiagramJson)
+        assertEquals(VisualValidationStatus.VERIFIED_WITH_UNCERTAINTY, omittedDiagramRes.status)
+        assertTrue(omittedDiagramRes.uncertaintyWarnings.any { it.contains("Thermistor Bridge") })
+
+        // 5. Dangling referencedElementLabels -> uncertaintyWarnings non-empty
+        val danglingRefJson = JSONObject("""
+            {
+              "overallUncertainty": "clear",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "question_text", "confidence": "clear", "label": "Q1", "referencedElementLabels": ["Missing Figure 9"] }
+              ]
+            }
+        """.trimIndent())
+        val danglingRes = VisualUnderstandingValidator.validateQuestion(plainQ, danglingRefJson)
+        assertEquals(VisualValidationStatus.VERIFIED_WITH_UNCERTAINTY, danglingRes.status)
+        assertTrue(danglingRes.uncertaintyWarnings.any { it.contains("Missing Figure 9") })
+
+        // 6. Readable code element dropped without code block or syntax -> REQUIRES_CORRECTION
+        val droppedCodeJson = JSONObject("""
+            {
+              "overallUncertainty": "clear",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "code", "confidence": "clear", "label": "Snippet 1" }
+              ]
+            }
+        """.trimIndent())
+        assertEquals(
+            VisualValidationStatus.REQUIRES_CORRECTION,
+            VisualUnderstandingValidator.validateQuestion(plainQ, droppedCodeJson).status,
+        )
+
+        // 7. Readable table element with no table spec and no table block -> REQUIRES_CORRECTION
+        val tableElementOnlyJson = JSONObject("""
+            {
+              "overallUncertainty": "clear",
+              "visualElements": [
+                { "readingOrder": 1, "kind": "table", "confidence": "clear", "label": "Results Table" }
+              ]
+            }
+        """.trimIndent())
+        assertEquals(
+            VisualValidationStatus.REQUIRES_CORRECTION,
+            VisualUnderstandingValidator.validateQuestion(plainQ, tableElementOnlyJson).status,
+        )
+    }
 }
