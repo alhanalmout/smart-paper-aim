@@ -10,6 +10,12 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
 import android.os.SystemClock
+import com.example.orchestrator.AcademicDomain
+import com.example.orchestrator.ConsolidatedVerificationStatus
+import com.example.pipeline.PipelineStage
+import com.example.pipeline.PipelineStageStatus
+import com.example.pipeline.PipelineTrace
+import com.example.tools.ToolIds
 import com.google.firebase.appcheck.FirebaseAppCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
@@ -69,10 +75,72 @@ data class GeminiDiagState(
     val hint: String? = null,
 )
 
+data class LastSolveTimingSummary(
+    val hasSolve: Boolean = false,
+    val traceId: String = "omitted",
+    val overallStatus: String = "NO_SOLVE_YET",
+    val totalDurationMs: Long? = null,
+    val initialSolveMs: Long? = null,
+    val initialSolveStatus: String = "NOT_RECORDED",
+    val guidedGenerationMs: Long? = null,
+    val guidedGenerationStatus: String = "NOT_RECORDED",
+    val guidedTriggerReason: String = "none",
+    val persistenceMs: Long? = null,
+    val persistenceStatus: String = "NOT_RECORDED",
+    val failedStage: String = "none",
+    val failureCategory: String = "none",
+    val geminiCallCount: Int = 0,
+    val fallbackUsedCount: Int = 0,
+    val primaryDomains: List<String> = emptyList(),
+    val toolIdsUsed: List<String> = emptyList(),
+    val verificationStatuses: List<String> = emptyList(),
+    val correctionAttemptedCount: Int = 0,
+    val correctionAppliedCount: Int = 0,
+    val presentationIntegrityAllValid: Boolean = true,
+)
+
 object DiagnosticsHelper {
 
     const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
     const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+    const val INITIAL_SOLVE_STAGE_LABEL = "Initial Solve Stage (includes image preparation)"
+
+    private val TRACE_ID_REGEX = Regex("^sp_[0-9a-f]{8}$")
+    private val ALLOWED_DOMAIN_KEYS: Set<String> = AcademicDomain.entries.map { it.key }.toSet()
+    private val ALLOWED_TOOL_IDS: Set<String> = setOf(
+        ToolIds.NUMERICAL_COMPUTATION,
+        ToolIds.SYMBOLIC_MATHEMATICS,
+        ToolIds.EXTERNAL_RETRIEVAL,
+        ToolIds.CODE_EXECUTION,
+    )
+    private val ALLOWED_VERIFICATION_STATUSES: Set<String> =
+        ConsolidatedVerificationStatus.entries.map { it.key }.toSet()
+    private val ALLOWED_GUIDED_TRIGGERS: Set<String> = setOf(
+        "executed_tool_output",
+        "domain_conflict",
+        "decomposed_problem",
+        "missing_or_uncertain_data",
+        "domain_guided_complex",
+        "direct_single_pass_sufficient",
+    )
+    private val ALLOWED_STAGE_KEYS: Set<String> = PipelineStage.entries.map { it.key }.toSet()
+    private val FAILURE_CATEGORY_MAP: Map<String, String> = mapOf(
+        "TimeoutCancellationException" to "timeout",
+        "CancellationException" to "cancelled",
+        "cancelled" to "cancelled",
+        "QuotaExceededException" to "quota_exceeded",
+        "RequestTimeoutException" to "request_timeout",
+        "ResponseStoppedException" to "response_stopped",
+        "ServerException" to "server_error",
+        "FirebaseFirestoreException" to "firestore_error",
+        "IOException" to "network_error",
+        "UnknownHostException" to "network_error",
+        "SocketTimeoutException" to "network_error",
+        "IllegalStateException" to "illegal_state",
+        "IllegalArgumentException" to "illegal_argument",
+        "persistence_error" to "persistence_error",
+        "GuidedGenerationError" to "guided_generation_error",
+    )
 
     /**
      * Reads the app's public APK signing certificate SHA-1 fingerprint (colon-delimited hex).
@@ -274,6 +342,205 @@ object DiagnosticsHelper {
                 "Gemini responded but output could not be parsed as expected JSON."
             else ->
                 "Check App Check token registration, Firebase AI Logic enablement, and internet connectivity."
+        }
+    }
+
+    fun sanitizeTraceId(raw: String?): String {
+        val candidate = raw?.trim().orEmpty()
+        return if (TRACE_ID_REGEX.matches(candidate)) candidate else "omitted"
+    }
+
+    fun sanitizeDomains(raw: List<String>): List<String> =
+        raw.map { item ->
+            val norm = item.trim().lowercase()
+            if (norm in ALLOWED_DOMAIN_KEYS) norm else "unknown_domain"
+        }.distinct()
+
+    fun sanitizeToolIds(raw: List<String>): List<String> =
+        raw.map { item ->
+            val norm = item.trim()
+            if (norm in ALLOWED_TOOL_IDS) norm else "unknown_tool"
+        }.distinct()
+
+    fun sanitizeVerificationStatuses(raw: List<String>): List<String> =
+        raw.map { item ->
+            val norm = item.trim().lowercase()
+            if (norm in ALLOWED_VERIFICATION_STATUSES) norm else "unknown_status"
+        }.distinct()
+
+    fun sanitizeGuidedTriggerReason(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "none"
+        return trimmed.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { token -> if (token in ALLOWED_GUIDED_TRIGGERS) token else "unknown_trigger" }
+            .distinct()
+            .joinToString(",")
+            .ifBlank { "none" }
+    }
+
+    fun sanitizeFailureCategory(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "none"
+        return FAILURE_CATEGORY_MAP[trimmed] ?: "unexpected_error"
+    }
+
+    fun sanitizeFailedStage(stage: PipelineStage?, overallStatus: String): String {
+        if (stage == null) {
+            return if (overallStatus == "SUCCEEDED" || overallStatus == "NO_SOLVE_YET") {
+                "none"
+            } else {
+                "unknown_stage"
+            }
+        }
+        return if (stage.key in ALLOWED_STAGE_KEYS) stage.key else "unknown_stage"
+    }
+
+    fun formatDurationMs(durationMs: Long?): String =
+        if (durationMs != null && durationMs >= 0L) "$durationMs ms" else "Not recorded"
+
+    /**
+     * Converts an optional [PipelineTrace] into a strict, privacy-safe summary where
+     * missing stage measurements remain `null` (never conflated with `0 ms`) and
+     * persistence is marked `"Confirmed"` strictly on `HISTORY_PERSISTENCE: EXECUTED`.
+     */
+    fun buildLastSolveSummary(trace: PipelineTrace?): LastSolveTimingSummary {
+        if (trace == null) return LastSolveTimingSummary()
+
+        val initialRecord = trace.stages.lastOrNull { it.stage == PipelineStage.INITIAL_EXTRACTION }
+        val guidedRecord = trace.stages.lastOrNull { it.stage == PipelineStage.GUIDED_SOLUTION_GENERATION }
+        val persistRecord = trace.stages.lastOrNull { it.stage == PipelineStage.HISTORY_PERSISTENCE }
+
+        val hasAnyCancellation = trace.stages.any { it.status == PipelineStageStatus.CANCELLED } ||
+            trace.failureReasonSafe == "cancelled"
+        val persistFailed = persistRecord?.status == PipelineStageStatus.FAILED
+        val resultsReady = trace.stages.any {
+            it.stage == PipelineStage.RESULTS_HANDOFF && it.status == PipelineStageStatus.EXECUTED
+        }
+
+        val overallStatus = when {
+            hasAnyCancellation -> "CANCELLED"
+            persistFailed && resultsReady -> "SYNC_FAILED"
+            trace.failedStage != null && !resultsReady -> "FAILED"
+            trace.stages.any { it.status == PipelineStageStatus.FAILED } && !resultsReady -> "FAILED"
+            persistRecord?.status == PipelineStageStatus.EXECUTED && resultsReady -> "SUCCEEDED"
+            resultsReady && persistRecord == null -> "COMPLETED_UNCONFIRMED_SAVE"
+            else -> "FAILED"
+        }
+
+        val persistenceStatus = when (persistRecord?.status) {
+            PipelineStageStatus.EXECUTED -> "Confirmed"
+            PipelineStageStatus.FAILED -> "Failed"
+            PipelineStageStatus.CANCELLED -> "Cancelled"
+            PipelineStageStatus.SKIPPED -> "Skipped"
+            PipelineStageStatus.UNAVAILABLE -> "Unavailable"
+            null -> "Not recorded"
+        }
+
+        val initialStatus = when (initialRecord?.status) {
+            PipelineStageStatus.EXECUTED -> "EXECUTED"
+            PipelineStageStatus.FAILED -> "FAILED"
+            PipelineStageStatus.CANCELLED -> "CANCELLED"
+            PipelineStageStatus.SKIPPED -> "SKIPPED"
+            PipelineStageStatus.UNAVAILABLE -> "UNAVAILABLE"
+            null -> "NOT_RECORDED"
+        }
+
+        val guidedStatus = when (guidedRecord?.status) {
+            PipelineStageStatus.EXECUTED -> "EXECUTED"
+            PipelineStageStatus.FAILED -> "FAILED"
+            PipelineStageStatus.CANCELLED -> "CANCELLED"
+            PipelineStageStatus.SKIPPED -> "SKIPPED"
+            PipelineStageStatus.UNAVAILABLE -> "UNAVAILABLE"
+            null -> "NOT_RECORDED"
+        }
+
+        val safeTotalMs = trace.totalDurationMs.takeIf { it >= 0L }
+        val safeInitialMs = initialRecord?.durationMs?.takeIf {
+            it >= 0L && initialRecord.status != PipelineStageStatus.SKIPPED
+        }
+        val safeGuidedMs = guidedRecord?.durationMs?.takeIf {
+            it >= 0L && guidedRecord.status != PipelineStageStatus.SKIPPED && guidedRecord.status != PipelineStageStatus.UNAVAILABLE
+        }
+        val safePersistMs = persistRecord?.durationMs?.takeIf { it >= 0L }
+
+        val safeFailureCategory = if (overallStatus == "SUCCEEDED") {
+            "none"
+        } else {
+            val rawCat = trace.failureReasonSafe.ifBlank {
+                if (hasAnyCancellation) "cancelled" else ""
+            }
+            sanitizeFailureCategory(rawCat)
+        }
+
+        return LastSolveTimingSummary(
+            hasSolve = true,
+            traceId = sanitizeTraceId(trace.traceId),
+            overallStatus = overallStatus,
+            totalDurationMs = safeTotalMs,
+            initialSolveMs = safeInitialMs,
+            initialSolveStatus = initialStatus,
+            guidedGenerationMs = safeGuidedMs,
+            guidedGenerationStatus = guidedStatus,
+            guidedTriggerReason = sanitizeGuidedTriggerReason(trace.guidedPassTriggerReason),
+            persistenceMs = safePersistMs,
+            persistenceStatus = persistenceStatus,
+            failedStage = sanitizeFailedStage(trace.failedStage, overallStatus),
+            failureCategory = safeFailureCategory,
+            geminiCallCount = trace.geminiCallCount.coerceAtLeast(0),
+            fallbackUsedCount = trace.fallbackUsedCount.coerceAtLeast(0),
+            primaryDomains = sanitizeDomains(trace.primaryDomains),
+            toolIdsUsed = sanitizeToolIds(trace.toolIdsUsed),
+            verificationStatuses = sanitizeVerificationStatuses(trace.verificationStatuses),
+            correctionAttemptedCount = trace.correctionAttemptedCount.coerceAtLeast(0),
+            correctionAppliedCount = trace.correctionAppliedCount.coerceAtLeast(0),
+            presentationIntegrityAllValid = trace.presentationIntegrityAllValid,
+        )
+    }
+
+    /**
+     * Formats a strictly allowlisted, privacy-safe plain-text timing report.
+     * Contains zero user IDs, emails, tokens, API keys, question text, image paths, or raw errors.
+     */
+    fun formatDiagnosticTimingReport(
+        summary: LastSolveTimingSummary,
+        appVersionName: String,
+        appVersionCode: Int,
+        androidApiLevel: Int,
+    ): String {
+        val safeVersion = appVersionName.filter { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }
+            .take(24)
+            .ifBlank { "unknown" }
+        val guidedLine = when (summary.guidedGenerationStatus) {
+            "SKIPPED" -> "Skipped (${summary.guidedTriggerReason})"
+            "UNAVAILABLE" -> "Unavailable"
+            "NOT_RECORDED" -> "Not recorded"
+            else -> "${formatDurationMs(summary.guidedGenerationMs)} (${summary.guidedGenerationStatus}; trigger=${summary.guidedTriggerReason})"
+        }
+        val persistLine = when (summary.persistenceStatus) {
+            "Confirmed" -> "${formatDurationMs(summary.persistenceMs)} (Confirmed)"
+            "Not recorded" -> "Not recorded"
+            else -> "${formatDurationMs(summary.persistenceMs)} (${summary.persistenceStatus})"
+        }
+        return buildString {
+            appendLine("Smart Paper AI — Last Solve Timing Report")
+            appendLine("Scope: Latest capture/import solve (excludes Sample Worksheet Test)")
+            appendLine("App: v$safeVersion ($appVersionCode) | Android API: $androidApiLevel")
+            appendLine("Trace ID: ${summary.traceId}")
+            appendLine("Overall Status: ${summary.overallStatus}")
+            appendLine("Total Pipeline Duration: ${formatDurationMs(summary.totalDurationMs)}")
+            appendLine("$INITIAL_SOLVE_STAGE_LABEL: ${formatDurationMs(summary.initialSolveMs)} (${summary.initialSolveStatus})")
+            appendLine("Guided Generation: $guidedLine")
+            appendLine("Firestore Save: $persistLine")
+            appendLine("Failed Stage: ${summary.failedStage}")
+            appendLine("Failure Category: ${summary.failureCategory}")
+            appendLine("Gemini Calls: ${summary.geminiCallCount} | Fallbacks: ${summary.fallbackUsedCount}")
+            appendLine("Domains: ${summary.primaryDomains.ifEmpty { listOf("none") }.joinToString(",")}")
+            appendLine("Tools: ${summary.toolIdsUsed.ifEmpty { listOf("none") }.joinToString(",")}")
+            appendLine("Verification: ${summary.verificationStatuses.ifEmpty { listOf("none") }.joinToString(",")}")
+            appendLine("Corrections: attempted=${summary.correctionAttemptedCount}, applied=${summary.correctionAppliedCount}")
+            append("Presentation Integrity OK: ${summary.presentationIntegrityAllValid}")
         }
     }
 }

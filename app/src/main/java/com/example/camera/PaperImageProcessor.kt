@@ -469,19 +469,74 @@ object PaperImageProcessor {
             bottom = (rect.bottom + pad).coerceIn(0f, 1f),
         )
 
+    internal enum class MarginScanStrategy {
+        REFERENCE_FULL_IMAGE,
+        BAND_24,
+        BAND_96,
+        FIXED_AREA,
+        WHOLE_STRIP,
+    }
+
+    internal data class MarginScanMetrics(
+        val isEmpty: Boolean,
+        val getPixelsCalls: Int,
+        val pixelsRead: Long,
+        val peakBufferBytes: Long,
+    )
+
+    private const val FIXED_AREA_MAX_PIXELS = MAX_OUTPUT_DIMENSION * (MARGIN_TILE_SIZE + 1)
+
     /**
      * Inspects each of the four outer margin strips independently at full normalized resolution
      * (`originalNormalized`, up to 2048px) using 24x24px localized tiles so that even a 1px thin
      * circuit line, small edge text, touching table border, or faint handwritten margin note
      * on ANY single side aborts cropping safely rather than being diluted by downscaling or averaging.
+     *
+     * Retains [MarginScanStrategy.REFERENCE_FULL_IMAGE] as the default until physical-device
+     * Android ART benchmarks confirm the best speed/memory trade-off across target devices.
      */
     private fun areAllOuterStripsEmptyAtFullRes(
         bitmap: Bitmap,
         paddedBox: NormalizedRect,
+    ): Boolean = areAllOuterStripsEmptyAtFullResWithStrategy(
+        bitmap = bitmap,
+        paddedBox = paddedBox,
+        strategy = MarginScanStrategy.REFERENCE_FULL_IMAGE,
+    )
+
+    internal fun areAllOuterStripsEmptyAtFullResWithStrategy(
+        bitmap: Bitmap,
+        paddedBox: NormalizedRect,
+        strategy: MarginScanStrategy,
+        onMetrics: ((MarginScanMetrics) -> Unit)? = null,
+    ): Boolean = when (strategy) {
+        MarginScanStrategy.REFERENCE_FULL_IMAGE ->
+            areAllOuterStripsEmptyAtFullResReference(bitmap, paddedBox, onMetrics)
+        MarginScanStrategy.BAND_24 ->
+            areAllOuterStripsEmptyAtFullResBandScan(bitmap, paddedBox, fixedBandRows = MARGIN_TILE_SIZE, useFixedArea = false, onMetrics = onMetrics)
+        MarginScanStrategy.BAND_96 ->
+            areAllOuterStripsEmptyAtFullResBandScan(bitmap, paddedBox, fixedBandRows = MARGIN_TILE_SIZE * 4, useFixedArea = false, onMetrics = onMetrics)
+        MarginScanStrategy.FIXED_AREA ->
+            areAllOuterStripsEmptyAtFullResBandScan(bitmap, paddedBox, fixedBandRows = MARGIN_TILE_SIZE, useFixedArea = true, onMetrics = onMetrics)
+        MarginScanStrategy.WHOLE_STRIP ->
+            areAllOuterStripsEmptyAtFullResBandScan(bitmap, paddedBox, fixedBandRows = null, useFixedArea = false, onMetrics = onMetrics)
+    }
+
+    /**
+     * Preserved original full-image reference implementation for exact parity verification
+     * and baseline benchmarking. Do not remove until physical-device evaluation completes.
+     */
+    internal fun areAllOuterStripsEmptyAtFullResReference(
+        bitmap: Bitmap,
+        paddedBox: NormalizedRect,
+        onMetrics: ((MarginScanMetrics) -> Unit)? = null,
     ): Boolean {
         val w = bitmap.width
         val h = bitmap.height
-        if (w < 8 || h < 8) return false
+        if (w < 8 || h < 8) {
+            onMetrics?.invoke(MarginScanMetrics(isEmpty = false, getPixelsCalls = 0, pixelsRead = 0L, peakBufferBytes = 0L))
+            return false
+        }
 
         val cropLeft = (paddedBox.left * w).toInt().coerceIn(0, w - 1)
         val cropTop = (paddedBox.top * h).toInt().coerceIn(0, h - 1)
@@ -498,14 +553,215 @@ object PaperImageProcessor {
             val b = c and 0xFF
             luma[i] = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
         }
+        val peakBytes = (pixels.size.toLong() + luma.size.toLong()) * 4L + 256L * 4L
 
         // Check each cropped strip independently:
-        if (cropTop > 0 && !isStripEmpty(luma, w, h, 0, 0, w, cropTop)) return false
-        if (cropBottom < h && !isStripEmpty(luma, w, h, 0, cropBottom, w, h)) return false
-        if (cropLeft > 0 && !isStripEmpty(luma, w, h, 0, cropTop, cropLeft, cropBottom)) return false
-        if (cropRight < w && !isStripEmpty(luma, w, h, cropRight, cropTop, w, cropBottom)) return false
+        val result = when {
+            cropTop > 0 && !isStripEmpty(luma, w, h, 0, 0, w, cropTop) -> false
+            cropBottom < h && !isStripEmpty(luma, w, h, 0, cropBottom, w, h) -> false
+            cropLeft > 0 && !isStripEmpty(luma, w, h, 0, cropTop, cropLeft, cropBottom) -> false
+            cropRight < w && !isStripEmpty(luma, w, h, cropRight, cropTop, w, cropBottom) -> false
+            else -> true
+        }
+        onMetrics?.invoke(
+            MarginScanMetrics(
+                isEmpty = result,
+                getPixelsCalls = 1,
+                pixelsRead = w.toLong() * h.toLong(),
+                peakBufferBytes = peakBytes,
+            )
+        )
+        return result
+    }
 
-        return true
+    /**
+     * Exact-parity strip-by-strip / band-by-band scanner that never allocates full-image
+     * pixel or luminance arrays. Preserves disjoint strip order (top -> bottom -> left -> right),
+     * exact integer luminance formula, exact median, exact 1px right/bottom halo reads,
+     * 24x24px tile anomaly limits, and overall strip anomaly ratio check.
+     */
+    internal fun areAllOuterStripsEmptyAtFullResBandScan(
+        bitmap: Bitmap,
+        paddedBox: NormalizedRect,
+        fixedBandRows: Int?,
+        useFixedArea: Boolean,
+        onMetrics: ((MarginScanMetrics) -> Unit)? = null,
+    ): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 8 || h < 8) {
+            onMetrics?.invoke(MarginScanMetrics(isEmpty = false, getPixelsCalls = 0, pixelsRead = 0L, peakBufferBytes = 0L))
+            return false
+        }
+
+        val cropLeft = (paddedBox.left * w).toInt().coerceIn(0, w - 1)
+        val cropTop = (paddedBox.top * h).toInt().coerceIn(0, h - 1)
+        val cropRight = (paddedBox.right * w).toInt().coerceIn(cropLeft + 1, w)
+        val cropBottom = (paddedBox.bottom * h).toInt().coerceIn(cropTop + 1, h)
+
+        var getPixelsCalls = 0
+        var pixelsRead = 0L
+        var peakBufferBytes = 0L
+        val hist = IntArray(256)
+        peakBufferBytes = hist.size.toLong() * 4L
+
+        var reusablePixels = IntArray(0)
+        var reusableLuma = IntArray(0)
+        var reusableTileHits = IntArray(0)
+
+        fun ensurePixelCapacity(needed: Int): IntArray {
+            if (reusablePixels.size < needed) {
+                reusablePixels = IntArray(needed)
+            }
+            return reusablePixels
+        }
+
+        fun ensureLumaCapacity(needed: Int): IntArray {
+            if (reusableLuma.size < needed) {
+                reusableLuma = IntArray(needed)
+            }
+            return reusableLuma
+        }
+
+        fun ensureTileCapacity(tilesX: Int): IntArray {
+            if (reusableTileHits.size < tilesX) {
+                reusableTileHits = IntArray(tilesX)
+            }
+            return reusableTileHits
+        }
+
+        fun recordPeak() {
+            val current = (reusablePixels.size.toLong() + reusableLuma.size.toLong() + hist.size.toLong() + reusableTileHits.size.toLong()) * 4L
+            if (current > peakBufferBytes) peakBufferBytes = current
+        }
+
+        fun bandRowsFor(readWidth: Int, stripHeight: Int): Int = when {
+            useFixedArea -> (FIXED_AREA_MAX_PIXELS / readWidth.coerceAtLeast(1)).coerceIn(1, stripHeight)
+            fixedBandRows == null -> stripHeight
+            else -> fixedBandRows.coerceIn(1, stripHeight)
+        }
+
+        fun isStripEmptyBandScan(xStart: Int, yStart: Int, xEnd: Int, yEnd: Int): Boolean {
+            val stripW = xEnd - xStart
+            val stripH = yEnd - yStart
+            if (stripW <= 0 || stripH <= 0) return true
+
+            val total = stripW * stripH
+            hist.fill(0)
+
+            // Pass 1: exact histogram over [xStart, xEnd) x [yStart, yEnd) without halo reads.
+            val p1BandH = bandRowsFor(stripW, stripH)
+            val p1Buf = ensurePixelCapacity(stripW * p1BandH)
+            var y = yStart
+            while (y < yEnd) {
+                val bh = min(p1BandH, yEnd - y)
+                bitmap.getPixels(p1Buf, 0, stripW, xStart, y, stripW, bh)
+                getPixelsCalls++
+                pixelsRead += stripW.toLong() * bh.toLong()
+                val count = stripW * bh
+                for (i in 0 until count) {
+                    val c = p1Buf[i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    val lumaVal = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+                    hist[lumaVal]++
+                }
+                y += bh
+            }
+            recordPeak()
+
+            var median = 0
+            var acc = 0
+            val half = total / 2
+            for (v in 0..255) {
+                acc += hist[v]
+                if (acc >= half) {
+                    median = v
+                    break
+                }
+            }
+
+            // Pass 2: exact 1px right/bottom halo + monotonic tile-row anomaly counting.
+            val hasRightHalo = xEnd < w
+            val readW = stripW + if (hasRightHalo) 1 else 0
+            val p2BandH = bandRowsFor(readW, stripH)
+            val tilesX = ((stripW + MARGIN_TILE_SIZE - 1) / MARGIN_TILE_SIZE).coerceAtLeast(1)
+            val tileHits = ensureTileCapacity(tilesX)
+            var currentTileRow = -1
+            var totalAnomalies = 0
+
+            val maxReadRows = p2BandH + 1
+            val p2Buf = ensurePixelCapacity(readW * maxReadRows)
+            val lumaBuf = ensureLumaCapacity(readW * maxReadRows)
+            recordPeak()
+
+            y = yStart
+            while (y < yEnd) {
+                val bh = min(p2BandH, yEnd - y)
+                val readRows = bh + if (y + bh < h) 1 else 0
+                bitmap.getPixels(p2Buf, 0, readW, xStart, y, readW, readRows)
+                getPixelsCalls++
+                pixelsRead += readW.toLong() * readRows.toLong()
+
+                val readCount = readW * readRows
+                for (i in 0 until readCount) {
+                    val c = p2Buf[i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    lumaBuf[i] = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+                }
+
+                for (localY in 0 until bh) {
+                    val absY = y + localY
+                    val ty = (absY - yStart) / MARGIN_TILE_SIZE
+                    if (ty != currentTileRow) {
+                        for (t in 0 until tilesX) tileHits[t] = 0
+                        currentTileRow = ty
+                    }
+                    val rowOff = localY * readW
+                    val nextYOff = if (absY + 1 < h) (localY + 1) * readW else rowOff
+                    for (localX in 0 until stripW) {
+                        val absX = xStart + localX
+                        val idx = rowOff + localX
+                        val c = lumaBuf[idx]
+                        val nextX = if (absX + 1 < w) lumaBuf[idx + 1] else c
+                        val nextY = lumaBuf[nextYOff + localX]
+                        val isEdge = abs(nextX - c) >= 22 || abs(nextY - c) >= 22
+                        val isInkOutlier = abs(c - median) >= 28
+                        if (isEdge || isInkOutlier) {
+                            totalAnomalies++
+                            val tx = localX / MARGIN_TILE_SIZE
+                            tileHits[tx]++
+                            if (tileHits[tx] > MAX_MARGIN_TILE_ANOMALY_PIXELS) {
+                                return false
+                            }
+                        }
+                    }
+                }
+                y += bh
+            }
+
+            return (totalAnomalies.toFloat() / total) <= MAX_MARGIN_STRIP_ANOMALY_RATIO
+        }
+
+        val result = when {
+            cropTop > 0 && !isStripEmptyBandScan(0, 0, w, cropTop) -> false
+            cropBottom < h && !isStripEmptyBandScan(0, cropBottom, w, h) -> false
+            cropLeft > 0 && !isStripEmptyBandScan(0, cropTop, cropLeft, cropBottom) -> false
+            cropRight < w && !isStripEmptyBandScan(cropRight, cropTop, w, cropBottom) -> false
+            else -> true
+        }
+        onMetrics?.invoke(
+            MarginScanMetrics(
+                isEmpty = result,
+                getPixelsCalls = getPixelsCalls,
+                pixelsRead = pixelsRead,
+                peakBufferBytes = peakBufferBytes,
+            )
+        )
+        return result
     }
 
     private fun isStripEmpty(

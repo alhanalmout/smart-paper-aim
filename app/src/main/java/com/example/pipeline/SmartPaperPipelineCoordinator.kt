@@ -72,6 +72,7 @@ class SmartPaperPipelineCoordinator(
         preferredLanguage: PreferredLanguage,
         onProgress: (String) -> Unit = {},
         traceId: String = newTraceId(),
+        onTerminalTrace: ((PipelineTrace) -> Unit)? = null,
     ): Result<PaperPipelineResult> {
         val startedNs = System.nanoTime()
         val stageRecords = mutableListOf<PipelineStageRecord>()
@@ -89,24 +90,49 @@ class SmartPaperPipelineCoordinator(
                 onProgress = onProgress,
             )
         } catch (e: CancellationException) {
-            stageRecords.add(
+            appendTerminalIfAbsent(
+                stageRecords,
                 PipelineStageRecord(
                     stage = PipelineStage.INITIAL_EXTRACTION,
                     status = PipelineStageStatus.CANCELLED,
                     durationMs = elapsedMs(extractStart),
-                    reason = "Cancelled during initial extraction.",
+                    reason = "cancelled",
+                )
+            )
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                PipelineTrace(
+                    traceId = traceId,
+                    stages = stageRecords.toList(),
+                    failedStage = PipelineStage.INITIAL_EXTRACTION,
+                    failureReasonSafe = "cancelled",
+                    geminiCallCount = geminiCallCount,
+                    totalDurationMs = elapsedMs(startedNs),
                 )
             )
             throw e
         }
 
         val initialSolution = solveResult.getOrElse { error ->
-            stageRecords.add(
+            val errName = error.javaClass.simpleName
+            appendTerminalIfAbsent(
+                stageRecords,
                 PipelineStageRecord(
                     stage = PipelineStage.INITIAL_EXTRACTION,
                     status = PipelineStageStatus.FAILED,
                     durationMs = elapsedMs(extractStart),
-                    reason = error.javaClass.simpleName,
+                    reason = errName,
+                )
+            )
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                PipelineTrace(
+                    traceId = traceId,
+                    stages = stageRecords.toList(),
+                    failedStage = PipelineStage.INITIAL_EXTRACTION,
+                    failureReasonSafe = errName,
+                    geminiCallCount = geminiCallCount,
+                    totalDurationMs = elapsedMs(startedNs),
                 )
             )
             return Result.failure(error)
@@ -147,6 +173,7 @@ class SmartPaperPipelineCoordinator(
                 initialStages = stageRecords,
                 initialGeminiCallCount = geminiCallCount,
                 onProgress = onProgress,
+                onTerminalTrace = onTerminalTrace,
             )
             Result.success(result)
         } catch (e: CancellationException) {
@@ -187,6 +214,7 @@ class SmartPaperPipelineCoordinator(
         initialStages: List<PipelineStageRecord>,
         initialGeminiCallCount: Int,
         onProgress: (String) -> Unit,
+        onTerminalTrace: ((PipelineTrace) -> Unit)? = null,
     ): PaperPipelineResult {
         val stageRecords = initialStages.toMutableList()
         val toolIdsUsed = linkedSetOf<String>()
@@ -206,9 +234,59 @@ class SmartPaperPipelineCoordinator(
         var failedStage: PipelineStage? = null
         var failureReasonSafe = ""
 
+        // Strictly invocation-local tracking for accurate terminal failure/cancellation traces.
+        var activeStage: PipelineStage? = null
+        var activeStageStartNs: Long? = null
+        var activeQuestionIndex: Int? = null
+
+        fun buildPartialTerminalTrace(
+            terminalStatus: PipelineStageStatus,
+            reasonSafe: String,
+        ): PipelineTrace {
+            val stageForRecord = activeStage
+            if (stageForRecord != null) {
+                val dur = activeStageStartNs?.let { elapsedMs(it) } ?: -1L
+                appendTerminalIfAbsent(
+                    stageRecords,
+                    PipelineStageRecord(
+                        stage = stageForRecord,
+                        status = terminalStatus,
+                        questionIndex = activeQuestionIndex,
+                        durationMs = if (dur >= 0L) dur else 0L,
+                        reason = reasonSafe,
+                    )
+                )
+            }
+            return PipelineTrace(
+                traceId = traceId,
+                stages = stageRecords.toList(),
+                toolIdsUsed = toolIdsUsed.toList(),
+                toolStatuses = toolStatuses.toMap(),
+                domainEnginesUsed = domainEnginesUsed.toList(),
+                primaryDomains = primaryDomains.toList(),
+                verificationStatuses = verificationStatuses.toList(),
+                correctionAttemptedCount = correctionAttemptedCount,
+                correctionAppliedCount = correctionAppliedCount,
+                presentationProfileIds = presentationProfileIds.toList(),
+                presentationIntegrityAllValid = allIntegrityValid,
+                fallbackUsedCount = fallbackUsedCount,
+                failedStage = stageForRecord,
+                failureReasonSafe = reasonSafe,
+                geminiCallCount = geminiCallCount,
+                parseCount = parseCount,
+                guidedPassExecuted = guidedPassExecuted,
+                guidedPassTriggerReason = guidedPassTriggerReason,
+                totalDurationMs = elapsedMs(startedNs),
+            )
+        }
+
+        try {
         // Phase A: Per-question Understanding, Orchestration, Domain Intelligence, Planning & Plan-Selected Tools
         val preGenEntries = mutableListOf<PreGenerationEntry>()
         for ((index, rawQuestion) in paperSolution.questions.withIndex()) {
+            activeQuestionIndex = index
+            activeStage = PipelineStage.QUESTION_AND_VISUAL_UNDERSTANDING
+            activeStageStartNs = System.nanoTime()
             currentCoroutineContext().ensureActive()
             val artifacts = paperSolution.questionArtifacts.getOrNull(index)
             val visualResult: VisualUnderstandingResult? = artifacts?.visualValidation
@@ -250,6 +328,8 @@ class SmartPaperPipelineCoordinator(
             onProgress("Planning & analyzing ${problemInput.questionNumber}…")
 
             val orchStart = System.nanoTime()
+            activeStage = PipelineStage.AUTONOMOUS_ORCHESTRATION
+            activeStageStartNs = orchStart
             val orchestrationResult: OrchestrationResult = orchestrator.orchestrate(problemInput)
             val orchMs = elapsedMs(orchStart)
 
@@ -390,6 +470,9 @@ class SmartPaperPipelineCoordinator(
             )
         } else {
             val guidedStart = System.nanoTime()
+            activeQuestionIndex = null
+            activeStage = PipelineStage.GUIDED_SOLUTION_GENERATION
+            activeStageStartNs = guidedStart
             onProgress("Generating reasoning-guided solution…")
             val maybeGuidedResult = try {
                 currentCoroutineContext().ensureActive()
@@ -512,6 +595,9 @@ class SmartPaperPipelineCoordinator(
             }
 
             val verStart = System.nanoTime()
+            activeQuestionIndex = index
+            activeStage = PipelineStage.UNIVERSAL_VERIFICATION
+            activeStageStartNs = verStart
             val candidateBaseQuestion = effectiveArtifacts?.preAnnotationQuestion ?: effectiveQuestion
             val candidateSolution = CandidateSolution(
                 questionText = candidateBaseQuestion.questionText,
@@ -624,6 +710,9 @@ class SmartPaperPipelineCoordinator(
             currentCoroutineContext().ensureActive()
 
             val presStart = System.nanoTime()
+            activeQuestionIndex = index
+            activeStage = PipelineStage.ADAPTIVE_PRESENTATION
+            activeStageStartNs = presStart
             val presentationContext = PresentationContext(
                 question = enrichedQuestion,
                 parsedSolution = finalParsed,
@@ -673,6 +762,9 @@ class SmartPaperPipelineCoordinator(
             )
         }
 
+        activeQuestionIndex = null
+        activeStage = PipelineStage.RESULTS_HANDOFF
+        activeStageStartNs = System.nanoTime()
         stageRecords.add(
             PipelineStageRecord(
                 stage = PipelineStage.RESULTS_HANDOFF,
@@ -709,6 +801,45 @@ class SmartPaperPipelineCoordinator(
             questionResults = questionResults,
             trace = trace,
         )
+        } catch (e: CancellationException) {
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                buildPartialTerminalTrace(PipelineStageStatus.CANCELLED, "cancelled")
+            )
+            throw e
+        } catch (e: Exception) {
+            emitTerminalTraceSafe(
+                onTerminalTrace,
+                buildPartialTerminalTrace(PipelineStageStatus.FAILED, e.javaClass.simpleName)
+            )
+            throw e
+        }
+    }
+
+    private fun appendTerminalIfAbsent(
+        records: MutableList<PipelineStageRecord>,
+        record: PipelineStageRecord,
+    ) {
+        val alreadyHasTerminal = records.any { existing ->
+            existing.stage == record.stage &&
+                existing.questionIndex == record.questionIndex &&
+                (existing.status == PipelineStageStatus.FAILED || existing.status == PipelineStageStatus.CANCELLED)
+        }
+        if (!alreadyHasTerminal) {
+            records.add(record)
+        }
+    }
+
+    private fun emitTerminalTraceSafe(
+        callback: ((PipelineTrace) -> Unit)?,
+        trace: PipelineTrace,
+    ) {
+        if (callback == null) return
+        try {
+            callback(trace)
+        } catch (_: Exception) {
+            // Diagnostics callback must never mask the original pipeline failure or cancellation.
+        }
     }
 
     private fun normalizeQuestionNumber(raw: String): String =

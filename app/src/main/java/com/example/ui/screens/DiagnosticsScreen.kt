@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.UiState
 import com.example.diagnostics.CheckStatus
@@ -79,6 +82,8 @@ fun DiagnosticsScreen(
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
     val papersState by viewModel.papersState.collectAsStateWithLifecycle()
+    val lastTrace by viewModel.lastPipelineTrace.collectAsStateWithLifecycle()
+    val timingSummary = remember(lastTrace) { DiagnosticsHelper.buildLastSolveSummary(lastTrace) }
 
     val isDebugBuild = remember { isAppCheckDebugBuild() }
     val debugToken = remember(context) { getAppCheckDebugToken(context) }
@@ -503,6 +508,103 @@ fun DiagnosticsScreen(
             if (geminiState.errorDetail != null) {
                 HorizontalDivider()
                 DiagErrorBox(errorDetail = geminiState.errorDetail!!, hint = geminiState.hint)
+            }
+        }
+
+        // 6. Last Solve Timing card
+        val timingCardStatus = when {
+            !timingSummary.hasSolve -> CheckStatus.IDLE
+            timingSummary.overallStatus == "SUCCEEDED" -> CheckStatus.PASS
+            else -> CheckStatus.FAIL
+        }
+        DiagnosticsCard(
+            title = "Last Solve Timing",
+            icon = Icons.Rounded.Timer,
+            status = timingCardStatus,
+        ) {
+            Text(
+                text = "Latest capture/import solve only (excludes Sample Worksheet Test).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (!timingSummary.hasSolve) {
+                Text(
+                    text = "No capture or import solve recorded yet in this session.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            } else {
+                val guidedDisplay = when (timingSummary.guidedGenerationStatus) {
+                    "SKIPPED" -> "Skipped (${timingSummary.guidedTriggerReason})"
+                    "UNAVAILABLE" -> "Unavailable"
+                    "NOT_RECORDED" -> "Not recorded"
+                    else -> "${DiagnosticsHelper.formatDurationMs(timingSummary.guidedGenerationMs)} (${timingSummary.guidedGenerationStatus})"
+                }
+                val firestoreDisplay = when (timingSummary.persistenceStatus) {
+                    "Confirmed" -> "${DiagnosticsHelper.formatDurationMs(timingSummary.persistenceMs)} (Confirmed)"
+                    "Not recorded" -> "Not recorded"
+                    else -> "${DiagnosticsHelper.formatDurationMs(timingSummary.persistenceMs)} (${timingSummary.persistenceStatus})"
+                }
+                DiagKeyValueRow(
+                    label = "Overall Status",
+                    value = timingSummary.overallStatus,
+                    valueColor = if (timingSummary.overallStatus == "SUCCEEDED") {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    }
+                )
+                DiagKeyValueRow(
+                    label = "Total Pipeline Duration",
+                    value = DiagnosticsHelper.formatDurationMs(timingSummary.totalDurationMs),
+                    monospace = true
+                )
+                DiagKeyValueRow(
+                    label = DiagnosticsHelper.INITIAL_SOLVE_STAGE_LABEL,
+                    value = "${DiagnosticsHelper.formatDurationMs(timingSummary.initialSolveMs)} (${timingSummary.initialSolveStatus})",
+                    monospace = true
+                )
+                DiagKeyValueRow(
+                    label = "Guided Generation",
+                    value = guidedDisplay,
+                    monospace = true
+                )
+                DiagKeyValueRow(
+                    label = "Firestore Save",
+                    value = firestoreDisplay,
+                    monospace = true
+                )
+                HorizontalDivider()
+                val domainsText = timingSummary.primaryDomains.ifEmpty { listOf("none") }.joinToString(",")
+                val toolsText = timingSummary.toolIdsUsed.ifEmpty { listOf("none") }.joinToString(",")
+                Text(
+                    text = "trace=${timingSummary.traceId} • calls=${timingSummary.geminiCallCount} • fallbacks=${timingSummary.fallbackUsedCount} • domains=$domainsText • tools=$toolsText • failedStage=${timingSummary.failedStage} • failureCategory=${timingSummary.failureCategory}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FilledTonalButton(
+                onClick = {
+                    val report = DiagnosticsHelper.formatDiagnosticTimingReport(
+                        summary = timingSummary,
+                        appVersionName = BuildConfig.VERSION_NAME,
+                        appVersionCode = BuildConfig.VERSION_CODE,
+                        androidApiLevel = Build.VERSION.SDK_INT,
+                    )
+                    clipboard.setText(AnnotatedString(report))
+                    viewModel.emitMessage("Diagnostic timing report copied.")
+                },
+                enabled = timingSummary.hasSolve,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("copy_last_solve_report_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Copy Report")
             }
         }
 

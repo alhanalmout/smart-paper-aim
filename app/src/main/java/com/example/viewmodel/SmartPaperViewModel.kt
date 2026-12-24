@@ -560,15 +560,25 @@ class SmartPaperViewModel(
         }
         _activeSolvingCount.value += 1
         _solvingProgress.value = "Sending image to Gemini…"
+        val solveStartNs = System.nanoTime()
+        var terminalTraceReceived = false
+        var lastCoordinatorTrace: PipelineTrace? = null
+        var currentVmStage: PipelineStage? = null
+        var persistStartNs: Long? = null
         try {
             val pipelineResult = pipelineCoordinator.execute(
                 bitmap = bitmap,
                 preferredLanguage = preferredLang,
                 onProgress = { msg -> _solvingProgress.value = msg },
+                onTerminalTrace = { trace ->
+                    terminalTraceReceived = true
+                    _lastPipelineTrace.value = trace
+                },
             )
             pipelineResult.onSuccess { result ->
                 val solution = result.paperSolution
                 val traceSummary = result.trace.toSafeSummaryJson()
+                lastCoordinatorTrace = result.trace
 
                 // Cache rich Phase 4-8 contexts in memory (bounded LRU) for immediate ResultsScreen handoff
                 synchronized(presentationContextsByPaperId) {
@@ -582,7 +592,9 @@ class SmartPaperViewModel(
                     }
                 }
 
+                currentVmStage = PipelineStage.HISTORY_PERSISTENCE
                 val persistStart = System.nanoTime()
+                persistStartNs = persistStart
                 val updateRes = repository.updatePaperSolved(
                     sessionId = sessionId,
                     paperId = paperId,
@@ -602,6 +614,7 @@ class SmartPaperViewModel(
                     ),
                     failedStage = if (updateRes.isSuccess) result.trace.failedStage else PipelineStage.HISTORY_PERSISTENCE,
                     failureReasonSafe = if (updateRes.isSuccess) result.trace.failureReasonSafe else "persistence_error",
+                    totalDurationMs = ((System.nanoTime() - solveStartNs) / 1_000_000L).coerceAtLeast(0L),
                 )
                 _lastPipelineTrace.value = finalTrace
 
@@ -629,11 +642,44 @@ class SmartPaperViewModel(
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
+                if (!terminalTraceReceived) {
+                    val errName = err.javaClass.simpleName
+                    _lastPipelineTrace.value = PipelineTrace(
+                        traceId = "",
+                        stages = emptyList(),
+                        failedStage = null,
+                        failureReasonSafe = errName,
+                        totalDurationMs = ((System.nanoTime() - solveStartNs) / 1_000_000L).coerceAtLeast(0L),
+                    )
+                }
                 val msg = err.localizedMessage ?: "AI solving failed."
                 repository.updatePaperFailed(sessionId, paperId, msg)
                 emitMessage(msg)
             }
         } catch (e: CancellationException) {
+            val baseTrace = lastCoordinatorTrace
+            if (currentVmStage == PipelineStage.HISTORY_PERSISTENCE && baseTrace != null) {
+                val persistMs = persistStartNs?.let { ((System.nanoTime() - it) / 1_000_000L).coerceAtLeast(0L) } ?: -1L
+                _lastPipelineTrace.value = baseTrace.copy(
+                    stages = baseTrace.stages + PipelineStageRecord(
+                        stage = PipelineStage.HISTORY_PERSISTENCE,
+                        status = PipelineStageStatus.CANCELLED,
+                        durationMs = persistMs,
+                        reason = "cancelled",
+                    ),
+                    failedStage = PipelineStage.HISTORY_PERSISTENCE,
+                    failureReasonSafe = "cancelled",
+                    totalDurationMs = ((System.nanoTime() - solveStartNs) / 1_000_000L).coerceAtLeast(0L),
+                )
+            } else if (!terminalTraceReceived) {
+                _lastPipelineTrace.value = PipelineTrace(
+                    traceId = "",
+                    stages = emptyList(),
+                    failedStage = null,
+                    failureReasonSafe = "cancelled",
+                    totalDurationMs = ((System.nanoTime() - solveStartNs) / 1_000_000L).coerceAtLeast(0L),
+                )
+            }
             // Do not write a partial SOLVED status when cancelled mid-flight
             throw e
         } finally {
