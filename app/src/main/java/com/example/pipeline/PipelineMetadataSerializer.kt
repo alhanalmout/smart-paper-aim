@@ -20,6 +20,15 @@ object PipelineMetadataSerializer {
 
     private const val MAX_SUMMARY_JSON_BYTES = 700
 
+    internal fun truncateAtWordBoundary(text: String, maxChars: Int): String {
+        val trimmed = text.trim()
+        if (trimmed.length <= maxChars) return trimmed
+        val slice = trimmed.take(maxChars - 1)
+        val lastSpace = slice.lastIndexOf(' ')
+        val clean = if (lastSpace > maxChars / 2) slice.substring(0, lastSpace) else slice
+        return clean.trimEnd(',', ';', ':', ' ') + "…"
+    }
+
     fun encodeVerificationSummary(report: VerificationReport): String {
         val compactFallback = report.evidenceList.any { it.evidenceId == "ev_visual_compact_fallback" } ||
             report.limitations.any { it.contains("compact", ignoreCase = true) && it.contains("schema", ignoreCase = true) }
@@ -31,16 +40,32 @@ object PipelineMetadataSerializer {
             put("missingCount", report.missingDataFindings.size)
             put("unverifiedCount", report.unverifiedScope.size)
             if (compactFallback) put("compactFallback", true)
-            put("reason", report.statusReason.take(180))
+            put("reason", truncateAtWordBoundary(report.statusReason, 220))
             if (report.invalidFindings.isNotEmpty()) {
-                put("firstInvalid", report.invalidFindings.first().take(140))
+                put("firstInvalid", truncateAtWordBoundary(report.invalidFindings.first(), 240))
             }
             if (report.missingDataFindings.isNotEmpty()) {
-                put("firstMissing", report.missingDataFindings.first().take(140))
+                put("firstMissing", truncateAtWordBoundary(report.missingDataFindings.first(), 240))
             }
         }
         val raw = obj.toString()
         if (raw.toByteArray(Charsets.UTF_8).size <= MAX_SUMMARY_JSON_BYTES) return raw
+        val trimmedFallback = JSONObject().apply {
+            put("status", report.overallStatus.key)
+            put("independent", report.canClaimIndependentlyVerified && !compactFallback)
+            put("visualVerified", report.isVisualAccuracyIndependentlyVerified)
+            put("invalidCount", report.invalidFindings.size)
+            put("missingCount", report.missingDataFindings.size)
+            if (compactFallback) put("compactFallback", true)
+            if (report.invalidFindings.isNotEmpty()) {
+                put("firstInvalid", truncateAtWordBoundary(report.invalidFindings.first(), 200))
+            } else if (report.missingDataFindings.isNotEmpty()) {
+                put("firstMissing", truncateAtWordBoundary(report.missingDataFindings.first(), 200))
+            } else if (report.statusReason.isNotBlank()) {
+                put("reason", truncateAtWordBoundary(report.statusReason, 200))
+            }
+        }.toString()
+        if (trimmedFallback.toByteArray(Charsets.UTF_8).size <= MAX_SUMMARY_JSON_BYTES) return trimmedFallback
         return JSONObject().apply {
             put("status", report.overallStatus.key)
             put("independent", report.canClaimIndependentlyVerified && !compactFallback)

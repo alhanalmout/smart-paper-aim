@@ -51,4 +51,15 @@
     <string name="local_mode_sign_in">Sign in</string>
     <string name="local_mode_account_title">Local Mode (No Google Account)</string>
     <string name="local_mode_account_body">Camera, Photo Picker, and Gemini AI work locally. Sign in with Google to enable Firestore cloud sync.</string>
+
+    <string name="drive_title">Google Drive Image Backup</string>
+    <string name="drive_subtitle">Automatically uploads only the captured image (JPEG) as soon as it is taken. No solutions, text, or session files are uploaded.</string>
+    <string name="drive_connect">Connect Google Drive</string>
+    <string name="drive_reconnect">Reconnect Drive</string>
+    <string name="drive_disconnect">Disconnect</string>
+    <string name="drive_auto_upload_label">Auto-upload image on capture</string>
+    <string name="drive_status_connected">LINKED</string>
+    <string name="drive_status_disconnected">NOT LINKED</string>
+    <string name="drive_status_uploading">UPLOADING</string>
+    <string name="drive_status_reauth">REAUTH</string>
 </resources>

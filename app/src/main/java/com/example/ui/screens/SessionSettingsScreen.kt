@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,12 +24,15 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -35,6 +42,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,11 +65,15 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.auth.signOutUser
+import com.example.cloud.DriveAuthResult
+import com.example.cloud.DriveUploadStatus
+import com.example.cloud.GoogleDriveImageUploader
 import com.example.data.PreferredLanguage
 import com.example.data.UiState
 import com.example.viewmodel.SmartPaperViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -80,6 +92,7 @@ fun SessionSettingsScreen(
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val sessionsState by viewModel.sessionsState.collectAsStateWithLifecycle()
     val prefs by viewModel.localPreferences.collectAsStateWithLifecycle()
+    val driveUploadStatus by viewModel.driveUploadStatus.collectAsStateWithLifecycle()
 
     val currentUser = Firebase.auth.currentUser
     val sessions = (sessionsState as? UiState.Success)?.data.orEmpty()
@@ -87,6 +100,54 @@ fun SessionSettingsScreen(
     var showCreateDialog by remember { mutableStateOf(false) }
     var showJoinDialog by remember { mutableStateOf(false) }
     var editingLabel by remember(prefs.deviceLabel) { mutableStateOf(prefs.deviceLabel) }
+    var isAuthorizingDrive by remember { mutableStateOf(false) }
+
+    val driveAuthLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        isAuthorizingDrive = false
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            when (val parsed = GoogleDriveImageUploader.parseAuthorizationResult(context, activityResult.data)) {
+                is DriveAuthResult.Authorized -> {
+                    viewModel.onDriveAuthorized(currentUser?.email.orEmpty())
+                }
+                is DriveAuthResult.Failed -> viewModel.setDriveAuthError(parsed.message)
+                is DriveAuthResult.NeedsConsent -> viewModel.setDriveAuthError("Additional consent required.")
+            }
+        } else {
+            viewModel.emitMessage("Google Drive connection cancelled.")
+        }
+    }
+
+    val connectDrive: () -> Unit = {
+        if (!isAuthorizingDrive) {
+            isAuthorizingDrive = true
+            scope.launch {
+                when (val auth = GoogleDriveImageUploader.authorize(context)) {
+                    is DriveAuthResult.Authorized -> {
+                        isAuthorizingDrive = false
+                        viewModel.onDriveAuthorized(currentUser?.email.orEmpty())
+                    }
+                    is DriveAuthResult.NeedsConsent -> {
+                        try {
+                            driveAuthLauncher.launch(
+                                IntentSenderRequest.Builder(auth.pendingIntent.intentSender).build()
+                            )
+                        } catch (e: Exception) {
+                            isAuthorizingDrive = false
+                            viewModel.setDriveAuthError(
+                                e.localizedMessage ?: "Unable to open Google Drive consent screen."
+                            )
+                        }
+                    }
+                    is DriveAuthResult.Failed -> {
+                        isAuthorizingDrive = false
+                        viewModel.setDriveAuthError(auth.message)
+                    }
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -227,6 +288,188 @@ fun SessionSettingsScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(stringResource(R.string.session_join))
+                    }
+                }
+            }
+        }
+
+        // Google Drive Image-Only Cloud Backup Card
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(18.dp),
+            tonalElevation = 1.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("google_drive_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (prefs.driveLinked) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                            contentDescription = null,
+                            tint = if (prefs.driveLinked) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = stringResource(R.string.drive_title),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    val badgeLabel = when {
+                        driveUploadStatus is DriveUploadStatus.Uploading -> stringResource(R.string.drive_status_uploading)
+                        driveUploadStatus is DriveUploadStatus.NeedsReauth -> stringResource(R.string.drive_status_reauth)
+                        prefs.driveLinked -> stringResource(R.string.drive_status_connected)
+                        else -> stringResource(R.string.drive_status_disconnected)
+                    }
+                    val badgeBg = when {
+                        driveUploadStatus is DriveUploadStatus.NeedsReauth -> MaterialTheme.colorScheme.errorContainer
+                        prefs.driveLinked -> MaterialTheme.colorScheme.secondaryContainer
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val badgeFg = when {
+                        driveUploadStatus is DriveUploadStatus.NeedsReauth -> MaterialTheme.colorScheme.onErrorContainer
+                        prefs.driveLinked -> MaterialTheme.colorScheme.onSecondaryContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(color = badgeBg, shape = RoundedCornerShape(50)) {
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeFg,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = stringResource(R.string.drive_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (prefs.driveLinked) {
+                    if (prefs.driveAccountEmail.isNotBlank()) {
+                        Text(
+                            text = "Account: ${prefs.driveAccountEmail}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = stringResource(R.string.drive_auto_upload_label),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = prefs.driveAutoUploadEnabled,
+                            onCheckedChange = { viewModel.setDriveAutoUploadEnabled(it) },
+                            modifier = Modifier.testTag("drive_auto_upload_switch")
+                        )
+                    }
+                }
+
+                when (val status = driveUploadStatus) {
+                    is DriveUploadStatus.Uploading -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Uploading ${status.fileName}…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    is DriveUploadStatus.Success -> {
+                        Text(
+                            text = "Last uploaded: ${status.fileName} (folder: ${GoogleDriveImageUploader.DRIVE_FOLDER_NAME})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    is DriveUploadStatus.NeedsReauth -> {
+                        Text(
+                            text = status.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    is DriveUploadStatus.Error -> {
+                        Text(
+                            text = status.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    DriveUploadStatus.Idle -> Unit
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!prefs.driveLinked || driveUploadStatus is DriveUploadStatus.NeedsReauth) {
+                        Button(
+                            onClick = connectDrive,
+                            enabled = !isAuthorizingDrive,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("drive_connect_button")
+                        ) {
+                            if (isAuthorizingDrive) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudUpload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = if (prefs.driveLinked) {
+                                    stringResource(R.string.drive_reconnect)
+                                } else {
+                                    stringResource(R.string.drive_connect)
+                                }
+                            )
+                        }
+                    }
+                    if (prefs.driveLinked) {
+                        OutlinedButton(
+                            onClick = { viewModel.disconnectDrive() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("drive_disconnect_button")
+                        ) {
+                            Text(stringResource(R.string.drive_disconnect))
+                        }
                     }
                 }
             }

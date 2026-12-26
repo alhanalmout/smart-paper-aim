@@ -843,4 +843,58 @@ class VisualUnderstandingTest {
             VisualUnderstandingValidator.validateQuestion(plainQ, tableElementOnlyJson).status,
         )
     }
+
+    @Test
+    fun q5TruthTablesOmittedFromBlocks_promotedLosslesslyAndClearVisualMismatch() {
+        val rawJson = """
+            {
+              "summaryTitle": "Logic Gates Truth Tables",
+              "subject": "General Academic",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "5",
+                  "questionText": "Write the truth table of AND, OR and NOT gates.",
+                  "finalAnswer": "AND outputs 1 only if both inputs are 1; OR outputs 1 if either input is 1; NOT inverts its input.",
+                  "steps": ["AND gate output is 1 only when both inputs are 1.", "OR gate output is 1 if at least one input is 1.", "NOT gate inverts the single input."],
+                  "confidenceNote": "",
+                  "questionType": "theory",
+                  "visualExtraction": {
+                    "overallUncertainty": "clear",
+                    "tables": [
+                      { "title": "AND Gate", "headers": ["A", "B", "A AND B"], "rows": [{"cells": ["0", "0", "0"]}, {"cells": ["0", "1", "0"]}, {"cells": ["1", "0", "0"]}, {"cells": ["1", "1", "1"]}] },
+                      { "title": "OR Gate", "headers": ["A", "B", "A OR B"], "rows": [{"cells": ["0", "0", "0"]}, {"cells": ["0", "1", "1"]}, {"cells": ["1", "0", "1"]}, {"cells": ["1", "1", "1"]}] },
+                      { "title": "NOT Gate", "headers": ["A", "NOT A"], "rows": [{"cells": ["0", "1"]}, {"cells": ["1", "0"]}] }
+                    ]
+                  },
+                  "blocks": []
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val outcome = GeminiPaperSolver.parseAndValidateSolutionJson(rawJson, "gemini-4-hydrogen")
+        val visual = outcome.visualValidations.single()
+        assertEquals(VisualValidationStatus.VERIFIED, visual.status)
+
+        val q = outcome.result.questions.single()
+        val parsed = AdaptiveSolutionParser.parse(q.blocksJson)
+        val tables = parsed.blocks.filterIsInstance<SolutionBlock.Table>()
+        assertEquals(3, tables.size)
+        assertEquals("AND Gate", tables[0].title)
+        assertEquals("OR Gate", tables[1].title)
+        assertEquals("NOT Gate", tables[2].title)
+    }
+
+    @Test
+    fun unescapedLatexInJson_repairedBeforeJsonObjectParsing() {
+        val singleBackslashJson = """{"summaryTitle":"Base Conversion","subject":"Mathematics","detectedLanguage":"ENGLISH","questions":[{"questionNumber":"1","questionText":"Convert","finalAnswer":"${'$'}6\times64 + \frac{1}{2}${'$'}","steps":["Use ${'$'}0.225_{10}\times2 = 0.45${'$'}"],"confidenceNote":"","questionType":"mathematics"}]}"""
+        val outcome = GeminiPaperSolver.parseAndValidateSolutionJson(singleBackslashJson, "gemini-4-hydrogen")
+        val q = outcome.result.questions.single()
+        assertTrue("Expected \\times in step: ${q.steps.single()}", q.steps.single().contains("\\times"))
+        assertFalse(q.steps.single().contains('\t'))
+        assertTrue("Expected \\times in finalAnswer: ${q.finalAnswer}", q.finalAnswer.contains("\\times"))
+        assertTrue("Expected \\frac in finalAnswer: ${q.finalAnswer}", q.finalAnswer.contains("\\frac"))
+        assertFalse(q.finalAnswer.contains('\u000C'))
+    }
 }

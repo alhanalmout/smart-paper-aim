@@ -91,6 +91,54 @@ object MathExpressionParser {
     private val PROSE_SPAN_REGEX = Regex("""(?:[A-Za-z]{2,}\s+[A-Za-z]{2,}|\d+\s+[A-Za-z]{2,}|[A-Za-z]{2,}\s+\d+)""")
     private val MATH_OPERATOR_OR_SCRIPT_CHARS = charArrayOf('\\', '^', '_', '=', '<', '>', '+', '-', '*', '×', '÷', '±')
 
+    // Repairs LaTeX commands corrupted when a JSON parser interprets single-backslash escapes:
+    // e.g. "\times" -> '\t' + "imes", "\frac" -> '\u000C' + "rac", "\beta" -> '\u0008' + "eta",
+    // "\right" -> '\r' + "ight", "\text" -> '\t' + "ext".
+    private val CORRUPTED_TAB_CMD_REGEX = Regex(
+        """\t(imes|ext|heta|au|ilde|o(?![a-zA-Z])|an(?![a-zA-Z])|frac|riangle|op(?![a-zA-Z])|binom|dashv|o\b)"""
+    )
+    private val CORRUPTED_FORMFEED_CMD_REGEX = Regex("""\u000C(rac|orall|lat|box)""")
+    private val CORRUPTED_BACKSPACE_CMD_REGEX = Regex("""\u0008(eta|inom|ar(?![a-zA-Z])|egin|ot(?![a-zA-Z])|ullet|mod)""")
+    private val CORRUPTED_CR_CMD_REGEX = Regex("""\r(ight(?:arrow)?|ho(?![a-zA-Z])|angle|ceil|floor|m(?![a-zA-Z]))""")
+    private val CORRUPTED_LF_CMD_REGEX = Regex("""\n(eq(?![a-zA-Z])|e(?![a-zA-Z])|abla|otin(?![a-zA-Z])|ot(?![a-zA-Z])|eg(?![a-zA-Z]))""")
+    // Also restores stripped `imes` when immediately wedged between math operands (e.g. "0.225_{10}imes2", "6imes64").
+    private val STRIPPED_IMES_BETWEEN_MATH_REGEX = Regex("""([0-9}\])])imes(?=\s*[0-9({\\a-zA-Z-])""")
+    private val STRIPPED_IMES_IN_MATH_SPAN_REGEX = Regex("""(?<![a-zA-Z])imes(?=\s*[0-9({\\a-zA-Z-])""")
+
+    /**
+     * Repairs LaTeX commands damaged by unescaped single backslashes in JSON strings
+     * (both live responses and previously saved Firestore documents).
+     * Never modifies normal English words (like "times", "primes", "sometimes") or Windows paths.
+     */
+    fun repairCorruptedLatexEscapes(input: String, insideMathSpan: Boolean = false): String {
+        if (input.isEmpty()) return input
+        var repaired = input
+        if ('\t' in repaired) {
+            repaired = CORRUPTED_TAB_CMD_REGEX.replace(repaired) { "\\t${it.groupValues[1]}" }
+        }
+        if ('\u000C' in repaired) {
+            repaired = CORRUPTED_FORMFEED_CMD_REGEX.replace(repaired) { "\\f${it.groupValues[1]}" }
+        }
+        if ('\u0008' in repaired) {
+            repaired = CORRUPTED_BACKSPACE_CMD_REGEX.replace(repaired) { "\\b${it.groupValues[1]}" }
+        }
+        if ('\r' in repaired) {
+            repaired = CORRUPTED_CR_CMD_REGEX.replace(repaired) { "\\r${it.groupValues[1]}" }
+        }
+        if ('\n' in repaired) {
+            repaired = CORRUPTED_LF_CMD_REGEX.replace(repaired) { "\\n${it.groupValues[1]}" }
+        }
+        if (repaired.contains("imes")) {
+            repaired = if (insideMathSpan) {
+                STRIPPED_IMES_BETWEEN_MATH_REGEX.replace(repaired) { "${it.groupValues[1]}\\times " }
+                    .let { STRIPPED_IMES_IN_MATH_SPAN_REGEX.replace(it) { "\\times " } }
+            } else {
+                STRIPPED_IMES_BETWEEN_MATH_REGEX.replace(repaired) { "${it.groupValues[1]}\\times " }
+            }
+        }
+        return repaired
+    }
+
     fun stripMathDelimiters(raw: String): String {
         var current = raw.trim()
         when {
@@ -120,7 +168,7 @@ object MathExpressionParser {
                 rejectionReason = "empty",
             )
         }
-        val candidate = stripMathDelimiters(rawExpression)
+        val candidate = repairCorruptedLatexEscapes(stripMathDelimiters(rawExpression))
         if (candidate.isBlank()) {
             return MathValidationResult(
                 isValidForLatexRenderer = false,
@@ -208,6 +256,7 @@ object MathExpressionParser {
         detectBareMath: Boolean = true,
     ): List<MathSegment> {
         if (raw.isEmpty()) return emptyList()
+        val normalizedInput = repairCorruptedLatexEscapes(raw, insideMathSpan = false)
 
         val result = mutableListOf<MathSegment>()
         val textBuffer = StringBuilder()
@@ -226,14 +275,14 @@ object MathExpressionParser {
             }
         }
 
-        while (i < raw.length) {
-            val ch = raw[i]
+        while (i < normalizedInput.length) {
+            val ch = normalizedInput[i]
 
             // 1. Preserve inline code spans verbatim (`...`)
-            if (ch == '`' && !isEscapedAt(raw, i)) {
-                val close = findClosingBacktick(raw, i + 1)
+            if (ch == '`' && !isEscapedAt(normalizedInput, i)) {
+                val close = findClosingBacktick(normalizedInput, i + 1)
                 if (close != -1) {
-                    textBuffer.append(raw, i, close + 1)
+                    textBuffer.append(normalizedInput, i, close + 1)
                     i = close + 1
                     continue
                 }
@@ -241,11 +290,11 @@ object MathExpressionParser {
 
             // 2. Preserve URLs verbatim
             if ((ch == 'h' || ch == 'H' || ch == 'w' || ch == 'W') &&
-                (raw.startsWith("http://", i, ignoreCase = true) ||
-                    raw.startsWith("https://", i, ignoreCase = true) ||
-                    raw.startsWith("www.", i, ignoreCase = true))
+                (normalizedInput.startsWith("http://", i, ignoreCase = true) ||
+                    normalizedInput.startsWith("https://", i, ignoreCase = true) ||
+                    normalizedInput.startsWith("www.", i, ignoreCase = true))
             ) {
-                val urlMatch = URL_REGEX.matchAt(raw, i)
+                val urlMatch = URL_REGEX.matchAt(normalizedInput, i)
                 if (urlMatch != null) {
                     textBuffer.append(urlMatch.value)
                     i = urlMatch.range.last + 1
@@ -254,16 +303,19 @@ object MathExpressionParser {
             }
 
             // 3. Display math $$...$$
-            if (ch == '$' && i + 1 < raw.length && raw[i + 1] == '$' && !isEscapedAt(raw, i)) {
-                val close = findClosingDoubleDollar(raw, i + 2)
+            if (ch == '$' && i + 1 < normalizedInput.length && normalizedInput[i + 1] == '$' && !isEscapedAt(normalizedInput, i)) {
+                val close = findClosingDoubleDollar(normalizedInput, i + 2)
                 if (close != -1) {
-                    val inner = raw.substring(i + 2, close).trim()
+                    val inner = repairCorruptedLatexEscapes(
+                        normalizedInput.substring(i + 2, close).trim(),
+                        insideMathSpan = true,
+                    )
                     if (inner.isNotEmpty()) {
                         flushPlainText()
                         result.add(
                             MathSegment.DisplayMath(
                                 latex = inner,
-                                rawOriginal = raw.substring(i, close + 2),
+                                rawOriginal = normalizedInput.substring(i, close + 2),
                             )
                         )
                         i = close + 2
@@ -273,16 +325,19 @@ object MathExpressionParser {
             }
 
             // 4. Display math \[...\]
-            if (ch == '\\' && i + 1 < raw.length && raw[i + 1] == '[' && !isEscapedAt(raw, i)) {
-                val close = findClosingBracketMath(raw, i + 2, ']')
+            if (ch == '\\' && i + 1 < normalizedInput.length && normalizedInput[i + 1] == '[' && !isEscapedAt(normalizedInput, i)) {
+                val close = findClosingBracketMath(normalizedInput, i + 2, ']')
                 if (close != -1) {
-                    val inner = raw.substring(i + 2, close).trim()
+                    val inner = repairCorruptedLatexEscapes(
+                        normalizedInput.substring(i + 2, close).trim(),
+                        insideMathSpan = true,
+                    )
                     if (inner.isNotEmpty()) {
                         flushPlainText()
                         result.add(
                             MathSegment.DisplayMath(
                                 latex = inner,
-                                rawOriginal = raw.substring(i, close + 2),
+                                rawOriginal = normalizedInput.substring(i, close + 2),
                             )
                         )
                         i = close + 2
@@ -292,16 +347,19 @@ object MathExpressionParser {
             }
 
             // 5. Inline math \(...\)
-            if (ch == '\\' && i + 1 < raw.length && raw[i + 1] == '(' && !isEscapedAt(raw, i)) {
-                val close = findClosingBracketMath(raw, i + 2, ')')
-                if (close != -1 && !raw.substring(i + 2, close).contains("\n\n")) {
-                    val inner = raw.substring(i + 2, close).trim()
+            if (ch == '\\' && i + 1 < normalizedInput.length && normalizedInput[i + 1] == '(' && !isEscapedAt(normalizedInput, i)) {
+                val close = findClosingBracketMath(normalizedInput, i + 2, ')')
+                if (close != -1 && !normalizedInput.substring(i + 2, close).contains("\n\n")) {
+                    val inner = repairCorruptedLatexEscapes(
+                        normalizedInput.substring(i + 2, close).trim(),
+                        insideMathSpan = true,
+                    )
                     if (inner.isNotEmpty()) {
                         flushPlainText()
                         result.add(
                             MathSegment.InlineMath(
                                 latex = inner,
-                                rawOriginal = raw.substring(i, close + 2),
+                                rawOriginal = normalizedInput.substring(i, close + 2),
                             )
                         )
                         i = close + 2
@@ -311,16 +369,19 @@ object MathExpressionParser {
             }
 
             // 6. Display math \begin{env}...\end{env}
-            if (ch == '\\' && raw.startsWith("\\begin{", i) && !isEscapedAt(raw, i)) {
-                val beginMatch = BEGIN_ENV_REGEX.matchAt(raw, i)
+            if (ch == '\\' && normalizedInput.startsWith("\\begin{", i) && !isEscapedAt(normalizedInput, i)) {
+                val beginMatch = BEGIN_ENV_REGEX.matchAt(normalizedInput, i)
                 if (beginMatch != null && beginMatch.groupValues[1] in MATH_ENVIRONMENTS) {
                     val endTag = "\\end{${beginMatch.groupValues[1]}}"
-                    val endIdx = raw.indexOf(endTag, beginMatch.range.last + 1)
+                    val endIdx = normalizedInput.indexOf(endTag, beginMatch.range.last + 1)
                     if (endIdx != -1) {
                         val endPos = endIdx + endTag.length
-                        val fullEnv = raw.substring(i, endPos)
+                        val fullEnv = repairCorruptedLatexEscapes(
+                            normalizedInput.substring(i, endPos),
+                            insideMathSpan = true,
+                        )
                         flushPlainText()
-                        result.add(MathSegment.DisplayMath(latex = fullEnv, rawOriginal = fullEnv))
+                        result.add(MathSegment.DisplayMath(latex = fullEnv, rawOriginal = normalizedInput.substring(i, endPos)))
                         i = endPos
                         continue
                     }
@@ -328,12 +389,12 @@ object MathExpressionParser {
             }
 
             // 7. Inline math $...$ (currency-safe and cross-pair prose-safe)
-            if (ch == '$' && !isEscapedAt(raw, i) && !(i + 1 < raw.length && raw[i + 1] == '$')) {
-                val close = findClosingSingleDollarSameLine(raw, i + 1)
+            if (ch == '$' && !isEscapedAt(normalizedInput, i) && !(i + 1 < normalizedInput.length && normalizedInput[i + 1] == '$')) {
+                val close = findClosingSingleDollarSameLine(normalizedInput, i + 1)
                 if (close != -1) {
-                    val rawInner = raw.substring(i + 1, close)
-                    val trimmedInner = rawInner.trim()
-                    val charAfterClose = raw.getOrNull(close + 1)
+                    val rawInner = normalizedInput.substring(i + 1, close)
+                    val trimmedInner = repairCorruptedLatexEscapes(rawInner.trim(), insideMathSpan = true)
+                    val charAfterClose = normalizedInput.getOrNull(close + 1)
                     if (trimmedInner.isNotEmpty() && !isInvalidSingleDollarMath(rawInner, charAfterClose)) {
                         if (isPlainNumericOrRadixLiteral(trimmedInner)) {
                             // Unwrap redundant $...$ around plain numbers / uppercase hex literals
@@ -344,7 +405,7 @@ object MathExpressionParser {
                             result.add(
                                 MathSegment.InlineMath(
                                     latex = trimmedInner,
-                                    rawOriginal = raw.substring(i, close + 1),
+                                    rawOriginal = normalizedInput.substring(i, close + 1),
                                 )
                             )
                         }
@@ -356,10 +417,10 @@ object MathExpressionParser {
 
             // 8. Conservative bare math detection (only safe commands & explicit scientific notation)
             if (detectBareMath) {
-                if (ch == '\\' && !isEscapedAt(raw, i)) {
-                    val bareCommandSpan = matchBareLatexCommandSpan(raw, i)
+                if (ch == '\\' && !isEscapedAt(normalizedInput, i)) {
+                    val bareCommandSpan = matchBareLatexCommandSpan(normalizedInput, i)
                     if (bareCommandSpan != null) {
-                        val spanText = raw.substring(i, bareCommandSpan)
+                        val spanText = normalizedInput.substring(i, bareCommandSpan)
                         flushPlainText()
                         result.add(MathSegment.InlineMath(latex = spanText, rawOriginal = spanText))
                         i = bareCommandSpan
@@ -368,7 +429,7 @@ object MathExpressionParser {
                 }
 
                 if (ch.isDigit()) {
-                    val sciMatch = SCIENTIFIC_POWER_REGEX.matchAt(raw, i)
+                    val sciMatch = SCIENTIFIC_POWER_REGEX.matchAt(normalizedInput, i)
                     if (sciMatch != null) {
                         val mantissa = sciMatch.groupValues[1]
                         val exp = braceExponent(sciMatch.groupValues[3])
@@ -383,7 +444,7 @@ object MathExpressionParser {
                         i = sciMatch.range.last + 1
                         continue
                     }
-                    val tenMatch = POWER_TEN_REGEX.matchAt(raw, i)
+                    val tenMatch = POWER_TEN_REGEX.matchAt(normalizedInput, i)
                     if (tenMatch != null) {
                         val exp = braceExponent(tenMatch.groupValues[1])
                         val original = tenMatch.value
@@ -400,9 +461,9 @@ object MathExpressionParser {
                 }
 
                 if (ch.isLetter()) {
-                    val prevChar = raw.getOrNull(i - 1)
+                    val prevChar = normalizedInput.getOrNull(i - 1)
                     if (prevChar == null || (!prevChar.isLetterOrDigit() && prevChar != '_' && prevChar != '\\')) {
-                        val unitOrVarMatch = UNIT_OR_VAR_POWER_REGEX.matchAt(raw, i)
+                        val unitOrVarMatch = UNIT_OR_VAR_POWER_REGEX.matchAt(normalizedInput, i)
                         if (unitOrVarMatch != null) {
                             val base = unitOrVarMatch.groupValues[1]
                             val exp = braceExponent(unitOrVarMatch.groupValues[2])

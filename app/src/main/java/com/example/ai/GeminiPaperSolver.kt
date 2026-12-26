@@ -681,16 +681,21 @@ class GeminiPaperSolver internal constructor(
                   For BOTH `mcq` and `true_false`, set `finalAnswer` to `<questionNumber>: <concise answer>`
                   (e.g. `Q1: True` or `Q2: B) 42`) and put the full detailed explanation in `steps`.
                 - Essay / Theory / Truth-Table / Descriptive questions: put COMPLETE step-by-step explanations
-                  in `steps` (and structured `table` blocks when requested) and provide a concise real answer or
-                  key summary in `finalAnswer` (NEVER write meta placeholders like `provided in the steps/blocks`).
+                  in `steps` AND emit EVERY extracted truth table or data table as a `{"type":"table", ...}` block
+                  inside `blocks` (in addition to `visualExtraction.tables`). Provide a concise real answer or
+                  key summary in `finalAnswer` (NEVER write meta placeholders like `provided in the steps/blocks`
+                  or `Truth tables provided in structured tables`).
                 - Binary / Radix / Two's Complement Arithmetic: perform ALL binary additions/subtractions strictly
                   in BASE 2 with proper binary carries (1 + 1 = 10 in binary, NEVER decimal digits like `12111` or
                   `2201122`). Double-check every bit position by converting back to decimal.
             - MATH FORMATTING: In prose fields (`steps`, `finalAnswer`, `paragraph`, `list`, `callout`, `mcq`,
               and `substitution` `law`/`substitution`), wrap mathematical expressions, fractions, summations,
               subscripts, superscripts, roots, and scientific notation in `${'$'}...${'$'}` using clean KaTeX-compatible
-              LaTeX (e.g. `${'$'}\sum_{i=1}^{n} RTT_i + 2 \cdot RTT_0${'$'}`, `${'$'}2.4 \times 10^8\text{ m/s}${'$'}`) instead of
+              LaTeX (e.g. `${'$'}\\sum_{i=1}^{n} RTT_i + 2 \\cdot RTT_0${'$'}`, `${'$'}2.4 \\times 10^8\\text{ m/s}${'$'}`) instead of
               pseudo-math prose like `sum from i=1 to n`. Keep `formula.latex` pure LaTeX without `${'$'}${'$'}`.
+              CRITICAL JSON ESCAPING: Always double-escape EVERY LaTeX backslash inside JSON strings
+              (`\\times`, `\\frac`, `\\text`, `\\theta`, `\\beta`, `\\neq`, `\\right`, `\\begin`, `\\end`) so JSON
+              decoding never corrupts `\t`, `\f`, `\b`, `\n`, or `\r` sequences.
             - STRICT RULE: Never fabricate `gantt`, `chart`, `table`, or missing values. Support Arabic and
               English natively (keep LaTeX, code identifiers, and numeric units accurate).
             - If the image is too blurry, cropped, or contains no readable question, explain clearly what is
@@ -1552,7 +1557,8 @@ class GeminiPaperSolver internal constructor(
                 throw IllegalArgumentException("Incomplete or truncated JSON response.")
             }
 
-            val json = JSONObject(trimmed)
+            val repairedJson = repairUnescapedLatexInJson(trimmed)
+            val json = JSONObject(repairedJson)
             val title = json.optString("summaryTitle", "Captured Paper")
                 .trim()
                 .ifBlank { "Captured Paper" }
@@ -1597,6 +1603,11 @@ class GeminiPaperSolver internal constructor(
                 }
 
                 val sanitizedBlocksJson = sanitizeQuestionBlocks(obj.opt("blocks"))
+                val visualExtractionObj = obj.optJSONObject("visualExtraction")
+                val blocksWithPromotedTables = promoteMissingExtractedTablesIntoBlocks(
+                    blocksJson = sanitizedBlocksJson,
+                    visualExtractionObj = visualExtractionObj,
+                )
 
                 val solvedQuestion = SolvedQuestion(
                     number = obj.optString("questionNumber", "Q${i + 1}").trim()
@@ -1606,7 +1617,7 @@ class GeminiPaperSolver internal constructor(
                     steps = steps,
                     confidenceNote = obj.optString("confidenceNote", "").trim(),
                     questionType = normalizedQuestionType,
-                    blocksJson = sanitizedBlocksJson,
+                    blocksJson = blocksWithPromotedTables,
                 )
                 val mathVerificationObj = obj.optJSONObject("mathVerification")
                 val validationResult = LinearProgrammingValidator.validateQuestion(
@@ -1619,7 +1630,6 @@ class GeminiPaperSolver internal constructor(
                     programmingVerificationJson = programmingVerificationObj,
                     codeExecutionSandbox = codeExecutionSandbox,
                 )
-                val visualExtractionObj = obj.optJSONObject("visualExtraction")
                 val visualResult = VisualUnderstandingValidator.validateQuestion(
                     question = solvedQuestion,
                     visualExtractionJson = visualExtractionObj,
@@ -1885,6 +1895,166 @@ class GeminiPaperSolver internal constructor(
             }
 
             return if (sanitized.length() > 0) sanitized.toString() else ""
+        }
+        private val JSON_UNESCAPED_LATEX_CMD_PREFIXES = listOf(
+            // \t collisions
+            "times", "text", "textbf", "textit", "textrm", "theta", "tau", "tilde", "tfrac", "triangle", "tbinom", "to", "tan", "top",
+            // \f collisions
+            "frac", "forall", "flat", "fbox",
+            // \b collisions
+            "beta", "binom", "bar", "begin", "bot", "bullet", "bmod",
+            // \n collisions
+            "neq", "ne", "nu", "nabla", "notin", "not", "neg",
+            // \r collisions
+            "rightarrow", "Rightarrow", "right", "rho", "rangle", "rceil", "rfloor", "mathrm",
+        )
+
+        /**
+         * Doubles single backslashes inside JSON string literals when they start a LaTeX command
+         * that collides with a JSON escape (`\t`, `\f`, `\b`, `\n`, `\r`). Preserves real JSON
+         * escapes (like `\n` line breaks, `\"`, `\\times`) untouched.
+         */
+        internal fun repairUnescapedLatexInJson(rawJson: String): String {
+            if ('\\' !in rawJson) return rawJson
+            val sb = StringBuilder(rawJson.length + 32)
+            var inString = false
+            var i = 0
+            while (i < rawJson.length) {
+                val c = rawJson[i]
+                if (!inString) {
+                    if (c == '"') inString = true
+                    sb.append(c)
+                    i++
+                    continue
+                }
+                if (c == '"') {
+                    inString = false
+                    sb.append(c)
+                    i++
+                    continue
+                }
+                if (c == '\\' && i + 1 < rawJson.length) {
+                    val next = rawJson[i + 1]
+                    if (next == '\\' || next == '"' || next == '/' || next == 'u') {
+                        // Already escaped sequence — copy verbatim so we never double-escape \\times.
+                        sb.append(c).append(next)
+                        i += 2
+                        continue
+                    }
+                    val matchedCmd = JSON_UNESCAPED_LATEX_CMD_PREFIXES.firstOrNull { cmd ->
+                        rawJson.startsWith(cmd, startIndex = i + 1) && run {
+                            val after = rawJson.getOrNull(i + 1 + cmd.length)
+                            after == null || !after.isLetter()
+                        }
+                    }
+                    val isSafeMatch = matchedCmd != null && when (matchedCmd) {
+                        "to" -> rawJson.getOrNull(i + 3) != ' '
+                        "not" -> rawJson.getOrNull(i + 4)?.let { it == '\\' || it == '=' || it == '{' } == true
+                        "ne" -> rawJson.getOrNull(i + 3)?.let { it == ' ' || it == '\\' || it.isDigit() } == true
+                        else -> true
+                    }
+                    if (isSafeMatch) {
+                        sb.append("\\\\").append(next)
+                        i += 2
+                        continue
+                    }
+                    sb.append(c).append(next)
+                    i += 2
+                    continue
+                }
+                sb.append(c)
+                i++
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Losslessly promotes valid structured tables from `visualExtraction.tables` into `blocks`
+         * whenever Gemini extracted tables accurately into `visualExtraction` but omitted their
+         * matching `{"type":"table"}` entries from `blocks` (e.g., truth table questions).
+         * Never modifies existing `table` blocks and never fabricates missing cells.
+         */
+        internal fun promoteMissingExtractedTablesIntoBlocks(
+            blocksJson: String,
+            visualExtractionObj: JSONObject?,
+        ): String {
+            val extractedTables = visualExtractionObj?.optJSONArray("tables") ?: return blocksJson
+            if (extractedTables.length() == 0) return blocksJson
+
+            val blocksArr = if (blocksJson.isNotBlank()) {
+                runCatching { JSONArray(blocksJson) }.getOrNull() ?: JSONArray()
+            } else {
+                JSONArray()
+            }
+
+            val existingTitles = mutableSetOf<String>()
+            var existingTableCount = 0
+            for (i in 0 until blocksArr.length()) {
+                val obj = blocksArr.optJSONObject(i) ?: continue
+                if (obj.optString("type").equals("table", ignoreCase = true)) {
+                    existingTableCount++
+                    val title = obj.optString("title").trim().lowercase()
+                    if (title.isNotEmpty()) existingTitles.add(title)
+                }
+            }
+
+            if (existingTableCount >= extractedTables.length()) return blocksJson
+
+            var promotedAny = false
+            for (t in 0 until extractedTables.length()) {
+                if (existingTableCount >= extractedTables.length()) break
+                val tbl = extractedTables.optJSONObject(t) ?: continue
+                val title = tbl.optString("title").trim()
+                if (title.isNotEmpty() && title.lowercase() in existingTitles) continue
+
+                val headers = tbl.optJSONArray("headers")
+                val rows = tbl.optJSONArray("rows")
+                val hasHeaders = headers != null && headers.length() > 0
+                val hasRows = rows != null && rows.length() > 0
+                if (!hasHeaders && !hasRows) continue
+
+                val tableBlock = JSONObject().apply {
+                    put("type", "table")
+                    if (title.isNotEmpty()) put("title", title)
+                    if (hasHeaders) {
+                        val cleanHeaders = JSONArray()
+                        for (h in 0 until headers.length()) {
+                            cleanHeaders.put(headers.optString(h, ""))
+                        }
+                        put("headers", cleanHeaders)
+                    } else {
+                        put("headers", JSONArray())
+                    }
+                    val cleanRows = JSONArray()
+                    if (hasRows) {
+                        for (r in 0 until rows.length()) {
+                            val rowEl = rows.opt(r)
+                            val cellsArr = when (rowEl) {
+                                is JSONObject -> rowEl.optJSONArray("cells")
+                                is JSONArray -> rowEl
+                                else -> null
+                            } ?: continue
+                            val rowCells = JSONArray()
+                            for (c in 0 until cellsArr.length()) {
+                                rowCells.put(cellsArr.optString(c, ""))
+                            }
+                            cleanRows.put(JSONObject().put("cells", rowCells))
+                        }
+                    }
+                    put("rows", cleanRows)
+                }
+
+                // Only promote if it validates cleanly via AdaptiveSolutionParser
+                val singleParsed = AdaptiveSolutionParser.parse(JSONArray().put(tableBlock).toString())
+                if (singleParsed.blocks.any { it is com.example.ui.solution.SolutionBlock.Table }) {
+                    blocksArr.put(tableBlock)
+                    existingTableCount++
+                    if (title.isNotEmpty()) existingTitles.add(title.lowercase())
+                    promotedAny = true
+                }
+            }
+
+            return if (promotedAny) blocksArr.toString() else blocksJson
         }
     }
 }

@@ -11,6 +11,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiPaperSolver
 import com.example.camera.PaperImageProcessor
+import com.example.cloud.DriveAuthResult
+import com.example.cloud.DriveImageUploaderGateway
+import com.example.cloud.DriveUploadResult
+import com.example.cloud.DriveUploadStatus
+import com.example.cloud.GoogleDriveImageUploader
 import com.example.data.CaptureSource
 import com.example.data.DetectionPhase
 import com.example.data.DetectionSettings
@@ -99,6 +104,7 @@ class SmartPaperViewModel(
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val captureTimeoutMs: Long = DEFAULT_CAPTURE_TIMEOUT_MS,
     val isLocalMode: Boolean = false,
+    private val driveImageUploader: DriveImageUploaderGateway = GoogleDriveImageUploader,
 ) : ViewModel() {
 
     constructor(
@@ -177,6 +183,9 @@ class SmartPaperViewModel(
 
     private val _isOnline = MutableStateFlow(true)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
+
+    private val _driveUploadStatus = MutableStateFlow<DriveUploadStatus>(DriveUploadStatus.Idle)
+    val driveUploadStatus: StateFlow<DriveUploadStatus> = _driveUploadStatus.asStateFlow()
 
     private val autoSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -731,6 +740,9 @@ class SmartPaperViewModel(
             }
             if (!isCaptureTokenActive(captureToken)) return
 
+            // Upload ONLY the captured JPEG image to Google Drive immediately upon capture.
+            savedPath?.let { triggerInstantDriveImageUpload(it) }
+
             val memberUids = activeSession.value?.memberUids.orEmpty().ifEmpty { listOf(currentUserId) }
             val deviceLabel = latestLocalPreferences.deviceLabel
             val preferredLang = latestLocalPreferences.preferredLanguage
@@ -1213,6 +1225,84 @@ class SmartPaperViewModel(
     fun updateDetectionSettings(settings: DetectionSettings) {
         viewModelScope.launch {
             preferences.updateDetectionSettings(settings)
+        }
+    }
+
+    fun onDriveAuthorized(accountEmail: String = "") {
+        viewModelScope.launch {
+            preferences.setDriveLinked(accountEmail)
+            _driveUploadStatus.value = DriveUploadStatus.Idle
+            emitMessage("Google Drive connected — captured images will auto-upload.")
+        }
+    }
+
+    fun setDriveAutoUploadEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setDriveAutoUploadEnabled(enabled)
+        }
+    }
+
+    fun disconnectDrive() {
+        viewModelScope.launch {
+            preferences.clearDriveLink()
+            _driveUploadStatus.value = DriveUploadStatus.Idle
+            emitMessage("Google Drive disconnected.")
+        }
+    }
+
+    fun setDriveAuthError(message: String) {
+        _driveUploadStatus.value = DriveUploadStatus.Error(message)
+        emitMessage(message)
+    }
+
+    internal fun triggerInstantDriveImageUpload(savedImagePath: String): Job? {
+        val prefsSnapshot = latestLocalPreferences
+        if (!prefsSnapshot.driveLinked || !prefsSnapshot.driveAutoUploadEnabled) return null
+        if (savedImagePath.isBlank()) return null
+
+        val imageFile = File(savedImagePath)
+        val fileName = imageFile.name
+        return viewModelScope.launch(ioDispatcher) {
+            _driveUploadStatus.value = DriveUploadStatus.Uploading(fileName)
+            when (val authResult = driveImageUploader.authorize(appContext)) {
+                is DriveAuthResult.Authorized -> {
+                    val uploadResult = driveImageUploader.uploadCapturedImageOnly(
+                        accessToken = authResult.accessToken,
+                        imageFile = imageFile,
+                        cachedFolderId = prefsSnapshot.driveFolderId,
+                        onFolderResolved = { folderId ->
+                            preferences.setDriveFolderId(folderId)
+                        },
+                    )
+                    when (uploadResult) {
+                        is DriveUploadResult.Success -> {
+                            _driveUploadStatus.value = DriveUploadStatus.Success(
+                                fileName = uploadResult.fileName,
+                                fileId = uploadResult.fileId,
+                                uploadedAtMs = System.currentTimeMillis(),
+                            )
+                            emitMessage("Image backed up to Google Drive.")
+                        }
+                        is DriveUploadResult.NeedsReauth -> {
+                            _driveUploadStatus.value = DriveUploadStatus.NeedsReauth(uploadResult.message)
+                            emitMessage(uploadResult.message)
+                        }
+                        is DriveUploadResult.Failed -> {
+                            _driveUploadStatus.value = DriveUploadStatus.Error(uploadResult.message)
+                            emitMessage("Drive upload failed: ${uploadResult.message}")
+                        }
+                    }
+                }
+                is DriveAuthResult.NeedsConsent -> {
+                    val msg = "Google Drive permission needed — reconnect in Session settings."
+                    _driveUploadStatus.value = DriveUploadStatus.NeedsReauth(msg)
+                    emitMessage(msg)
+                }
+                is DriveAuthResult.Failed -> {
+                    _driveUploadStatus.value = DriveUploadStatus.Error(authResult.message)
+                    emitMessage("Drive upload failed: ${authResult.message}")
+                }
+            }
         }
     }
 

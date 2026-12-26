@@ -6,16 +6,23 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForwardIos
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +56,21 @@ import kotlin.math.ceil
 
 private sealed interface RenderedLineChunk {
     data class InlineRun(val parts: List<MathSegment>) : RenderedLineChunk
-    data class BlockFormula(val latex: String, val rawOriginal: String) : RenderedLineChunk
+    data class BlockFormula(
+        val latex: String,
+        val rawOriginal: String,
+        val trailingPunctuation: String = "",
+    ) : RenderedLineChunk
+}
+
+private val TRAILING_PUNCTUATION_ONLY_REGEX = Regex("""^\s*([.,;:!?]+)\s*$""")
+
+private fun shouldAutoPromoteLongEquation(latex: String): Boolean {
+    if (latex.length < 28) return false
+    val hasEquals = '=' in latex
+    val operatorCount = latex.count { it == '+' || it == '-' || it == '=' } +
+        Regex("""\\times|\\cdot""").findAll(latex).count()
+    return (hasEquals && operatorCount >= 3) || operatorCount >= 5
 }
 
 /**
@@ -64,11 +85,16 @@ fun SafeDisplayFormula(
     color: Color = MaterialTheme.colorScheme.onSurface,
     fontSize: TextUnit = 16.sp,
     fallbackStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    trailingPunctuation: String = "",
     modifier: Modifier = Modifier,
     testTagPrefix: String = "display_formula",
 ) {
     val validation = remember(latex) { MathExpressionParser.validateForLatexRenderer(latex) }
     val isDarkTheme = isSystemInDarkTheme()
+    val scrollState = rememberScrollState()
+    val canScrollRight by remember {
+        derivedStateOf { scrollState.maxValue > 0 && scrollState.value < scrollState.maxValue - 2 }
+    }
     val latexConfig = remember(fontSize, color) {
         LatexConfig(
             fontSize = fontSize,
@@ -81,30 +107,61 @@ fun SafeDisplayFormula(
     }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .semantics { contentDescription = "Formula: $rawOriginal" }
-                .testTag("${testTagPrefix}_scroll_container"),
-            contentAlignment = Alignment.CenterStart,
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (validation.isValidForLatexRenderer) {
-                Latex(
-                    latex = validation.normalizedLatex,
-                    config = latexConfig,
-                    isDarkTheme = isDarkTheme,
-                    modifier = Modifier.testTag("${testTagPrefix}_latex"),
-                )
-            } else {
-                SelectionContainer {
-                    Text(
-                        text = rawOriginal,
-                        style = fallbackStyle.copy(fontFamily = MonoFontFamily),
-                        color = color,
-                        modifier = Modifier.testTag("${testTagPrefix}_fallback_text"),
-                    )
+            Box(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(scrollState)
+                        .padding(end = if (canScrollRight) 20.dp else 0.dp)
+                        .semantics { contentDescription = "Formula: $rawOriginal" }
+                        .testTag("${testTagPrefix}_scroll_container"),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (validation.isValidForLatexRenderer) {
+                        Latex(
+                            latex = validation.normalizedLatex,
+                            config = latexConfig,
+                            isDarkTheme = isDarkTheme,
+                            modifier = Modifier.testTag("${testTagPrefix}_latex"),
+                        )
+                    } else {
+                        SelectionContainer {
+                            Text(
+                                text = rawOriginal,
+                                style = fallbackStyle.copy(fontFamily = MonoFontFamily),
+                                color = color,
+                                modifier = Modifier.testTag("${testTagPrefix}_fallback_text"),
+                            )
+                        }
+                    }
                 }
+                if (canScrollRight) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForwardIos,
+                            contentDescription = "Scroll formula horizontally",
+                            tint = color.copy(alpha = 0.45f),
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+            }
+            if (trailingPunctuation.isNotEmpty()) {
+                Text(
+                    text = trailingPunctuation,
+                    style = fallbackStyle,
+                    color = color,
+                    modifier = Modifier.padding(start = 2.dp),
+                )
             }
         }
     }
@@ -201,7 +258,7 @@ fun SafeMathText(
 
         BoxWithConstraints(modifier = modifier) {
             val maxInlineWidthPx = if (constraints.hasBoundedWidth && constraints.maxWidth > 0) {
-                constraints.maxWidth * 0.92f
+                constraints.maxWidth * 0.78f
             } else {
                 Float.POSITIVE_INFINITY
             }
@@ -240,16 +297,28 @@ fun SafeMathText(
                     }
                 }
 
-                segments.forEachIndexed { idx, segment ->
+                var i = 0
+                while (i < segments.size) {
+                    val segment = segments[i]
                     when (segment) {
-                        is MathSegment.PlainText -> currentRun.add(segment)
+                        is MathSegment.PlainText -> {
+                            val punctMatch = TRAILING_PUNCTUATION_ONLY_REGEX.matchEntire(segment.text)
+                            val prevBlock = out.lastOrNull() as? RenderedLineChunk.BlockFormula
+                            if (punctMatch != null && currentRun.isEmpty() && prevBlock != null && prevBlock.trailingPunctuation.isEmpty()) {
+                                out[out.lastIndex] = prevBlock.copy(trailingPunctuation = punctMatch.groupValues[1])
+                            } else {
+                                currentRun.add(segment)
+                            }
+                        }
                         is MathSegment.DisplayMath -> {
                             flushRun()
                             out.add(RenderedLineChunk.BlockFormula(segment.latex, segment.rawOriginal))
                         }
                         is MathSegment.InlineMath -> {
-                            val measured = measuredMap[idx]
-                            if (measured != null && measured.second.widthPx > maxInlineWidthPx) {
+                            val measured = measuredMap[i]
+                            val safeWidthPx = measured?.second?.widthPx?.let { it * 1.08f + 6f } ?: 0f
+                            val isLongEquation = measured != null && shouldAutoPromoteLongEquation(measured.first)
+                            if (measured != null && (safeWidthPx > maxInlineWidthPx || isLongEquation)) {
                                 flushRun()
                                 out.add(RenderedLineChunk.BlockFormula(measured.first, segment.rawOriginal))
                             } else {
@@ -257,6 +326,7 @@ fun SafeMathText(
                             }
                         }
                     }
+                    i++
                 }
                 flushRun()
                 out
@@ -305,6 +375,7 @@ fun SafeMathText(
                                     color = color,
                                     fontSize = displayFontSize,
                                     fallbackStyle = style,
+                                    trailingPunctuation = chunk.trailingPunctuation,
                                     modifier = Modifier.padding(vertical = 2.dp),
                                     testTagPrefix = "inline_promoted_formula",
                                 )
@@ -364,8 +435,8 @@ private fun RenderInlineMathRun(
                             dims.heightPx > 0f
                         ) {
                             val id = "math_$idx"
-                            val widthSp = with(density) { ceil(dims.widthPx + 2f).toSp() }
-                            val heightSp = with(density) { ceil(dims.heightPx + 2f).toSp() }
+                            val widthSp = with(density) { ceil(dims.widthPx + 6f).toSp() }
+                            val heightSp = with(density) { ceil(dims.heightPx + 3f).toSp() }
                             val normalizedLatex = validation.normalizedLatex
                             val rawOriginal = part.rawOriginal
                             inlineContentMap[id] = InlineTextContent(

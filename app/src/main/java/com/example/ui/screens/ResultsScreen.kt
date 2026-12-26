@@ -665,6 +665,19 @@ private fun QuestionVerificationBanner(
                     color = badgeTextColor,
                 )
             }
+            val showExplanation = (summary.overallStatus == ConsolidatedVerificationStatus.PARTIALLY_VERIFIED ||
+                summary.overallStatus == ConsolidatedVerificationStatus.UNVERIFIED) &&
+                summary.statusExplanation.isNotBlank() &&
+                summary.invalidFindings.isEmpty() &&
+                summary.missingDataFindings.isEmpty() &&
+                !summary.statusExplanation.equals("Restored from saved verification metadata.", ignoreCase = true)
+            if (showExplanation) {
+                Text(
+                    text = summary.statusExplanation,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = badgeTextColor.copy(alpha = 0.88f),
+                )
+            }
             if (summary.compactSchemaFallbackUsed) {
                 Text(
                     text = "Compact schema fallback used — structured blocks and visual extraction metadata were omitted.",

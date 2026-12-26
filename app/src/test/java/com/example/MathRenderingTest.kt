@@ -544,4 +544,52 @@ class MathRenderingTest {
         composeTestRule.onNodeWithText(expectedStep2).assertIsDisplayed()
         composeTestRule.onNodeWithText(expectedAnswer).assertIsDisplayed()
     }
+
+    // 15. Regression test for corrupted LaTeX escapes (\times -> \t+imes or stripped `imes`)
+    // and long multi-term equations promoting to horizontally scrollable display formulas.
+    @Test
+    fun scenario15_corruptedLatexTimesAndLongEquationPromotion_repairedWithoutBreakingProse() {
+        val corruptedTabTimes = "\$0.225_{10}\times2 = 0.45(0)\$, \$6\times64 + 2\times8 + 3\times1 + 7\times8^{-1} + 7\times8^{-2} = 384 + 16 + 3 + 0.875 + 0.109375\$."
+        val corruptedStrippedImes = "\$0.225_{10}imes2 = 0.45(0)\$, \$6imes64 + 2imes8 = 400\$"
+        val corruptedOther = "\$\u000Crac{1}{2} + \text{m/s} + \u0008eta\$"
+
+        val tabSegs = MathExpressionParser.segmentTextWithMath(corruptedTabTimes)
+        val tabMath = tabSegs.filterIsInstance<MathSegment.InlineMath>()
+        assertEquals(2, tabMath.size)
+        assertTrue("Expected \\times in '${tabMath[0].latex}'", tabMath[0].latex.contains("\\times"))
+        assertTrue("Expected \\times in '${tabMath[1].latex}'", tabMath[1].latex.contains("\\times"))
+        assertFalse(tabMath[1].latex.contains('\t'))
+
+        val strippedSegs = MathExpressionParser.segmentTextWithMath(corruptedStrippedImes)
+        val strippedMath = strippedSegs.filterIsInstance<MathSegment.InlineMath>()
+        assertEquals(2, strippedMath.size)
+        assertTrue(strippedMath[0].latex.contains("\\times"))
+        assertTrue(strippedMath[1].latex.contains("\\times"))
+
+        val otherSegs = MathExpressionParser.segmentTextWithMath(corruptedOther)
+        val otherMath = otherSegs.filterIsInstance<MathSegment.InlineMath>().single()
+        assertTrue(otherMath.latex.contains("\\frac{1}{2}"))
+        assertTrue(otherMath.latex.contains("\\text{m/s}"))
+        assertTrue(otherMath.latex.contains("\\beta"))
+
+        // Ordinary English words containing "imes" must stay untouched
+        val englishProse = "Sometimes primes and crimes appear many times."
+        val proseSegs = MathExpressionParser.segmentTextWithMath(englishProse)
+        assertFalse(MathExpressionParser.containsPotentialMath(proseSegs))
+        assertEquals(englishProse, proseSegs.joinToString("") { (it as MathSegment.PlainText).text })
+
+        // Long multi-term equation must promote to scrollable SafeDisplayFormula (no clipping)
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                SafeMathText(
+                    text = "1. (c) Octal 623.77 to Decimal: \$6imes64 + 2imes8 + 3imes1 + 7imes8^{-1} + 7imes8^{-2} = 384 + 16 + 3 + 0.875 + 0.109375\$.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("inline_promoted_formula_scroll_container").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("inline_promoted_formula_latex").assertIsDisplayed()
+    }
 }
