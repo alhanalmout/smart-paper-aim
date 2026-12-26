@@ -6,6 +6,7 @@ import com.example.data.PreferredLanguage
 import com.example.data.SolvedQuestion
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.QuestionDomain
+import com.example.verification.CrossStepConsistencyLayer
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -680,6 +681,11 @@ class GeminiPaperSolver internal constructor(
                 - Multiple Choice & True/False: for `mcq` include `mcq` (`options` with `isCorrect: true`) and `explanation`.
                   For BOTH `mcq` and `true_false`, set `finalAnswer` to `<questionNumber>: <concise answer>`
                   (e.g. `Q1: True` or `Q2: B) 42`) and put the full detailed explanation in `steps`.
+                  For multi-item True/False lists, preserve exact 1:1 numbering matching the original page, format
+                  each step with `→` between the statement and `True`/`False` (or `صح`/`خطأ`), carefully verify
+                  factual accuracy (for example, embedded computers may have little or no user interface), and
+                  build `finalAnswer` literally from the step verdicts (e.g. `False for 3, 5, 7.` or `خطأ: ٣، ٥`)
+                  without omitting or contradicting any item.
                 - Essay / Theory / Truth-Table / Descriptive questions: put COMPLETE step-by-step explanations
                   in `steps` AND emit EVERY extracted truth table or data table as a `{"type":"table", ...}` block
                   inside `blocks` (in addition to `visualExtraction.tables`). Provide a concise real answer or
@@ -1041,7 +1047,12 @@ class GeminiPaperSolver internal constructor(
         val invalidVisualPairs = initialOutcome.result.questions.zip(initialOutcome.visualValidations)
             .filter { (_, v) -> v.status == VisualValidationStatus.REQUIRES_CORRECTION }
 
-        if (invalidMathPairs.isEmpty() && invalidProgrammingPairs.isEmpty() && invalidVisualPairs.isEmpty()) {
+        val invalidTrueFalsePairs = initialOutcome.result.questions.mapNotNull { q ->
+            val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(q.steps, q.finalAnswer)
+            if (audit != null && !audit.isConsistent) q to audit else null
+        }
+
+        if (invalidMathPairs.isEmpty() && invalidProgrammingPairs.isEmpty() && invalidVisualPairs.isEmpty() && invalidTrueFalsePairs.isEmpty()) {
             return applyValidationAnnotations(initialOutcome)
         }
 
@@ -1075,6 +1086,14 @@ class GeminiPaperSolver internal constructor(
                 appendLine("Visual extraction verification found these errors in your previous response:")
                 appendLine(visualDetails)
                 appendLine("Preserve EVERY extracted table row, column, empty cell, and [UNREADABLE] cell in structured `table` blocks in exact original order, and report any cropped/unreadable regions honestly without claiming complete extraction.")
+            }
+            if (invalidTrueFalsePairs.isNotEmpty()) {
+                val tfDetails = invalidTrueFalsePairs.joinToString("\n") { (q, audit) ->
+                    "- ${q.number}: ${audit.summaryMessage}"
+                }
+                appendLine("Cross-step True/False verification found contradictions between your step verdicts and `finalAnswer`:")
+                appendLine(tfDetails)
+                appendLine("Re-check EVERY numbered True/False item factually and rebuild `finalAnswer` strictly from the exact step verdicts without omitting or contradicting any item.")
             }
             append("Provide the corrected JSON. $languageDirective")
         }
@@ -1588,7 +1607,7 @@ class GeminiPaperSolver internal constructor(
                 val stepsArray = obj.optJSONArray("steps")
                 val steps = buildList {
                     if (stepsArray != null) {
-                        for (j in 0 until minOf(stepsArray.length(), 25)) {
+                        for (j in 0 until minOf(stepsArray.length(), 80)) {
                             val step = stepsArray.optString(j).trim()
                             if (step.isNotEmpty() && step != "null") add(step)
                         }

@@ -959,6 +959,33 @@ object CrossStepConsistencyLayer {
             }
         }
 
+        // 5. True/False list consistency between steps and final answer
+        val tfAudit = detectTrueFalseDiscrepancies(context.solution.steps, context.solution.finalAnswer)
+        if (tfAudit != null && !tfAudit.isConsistent) {
+            issues.add(tfAudit.summaryMessage)
+            evidence.add(
+                VerificationEvidence(
+                    evidenceId = "ev_xstep_tf_contradiction",
+                    layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                    targetId = "final_answer:true_false",
+                    whatWasChecked = "True/False verdict consistency between step-by-step items and final answer summary",
+                    verificationMethod = "true_false_list_cross_check",
+                    inputs = mapOf(
+                        "contradicting_true_claimed_false" to tfAudit.contradictingTrueClaimedFalse.joinToString(", "),
+                        "contradicting_false_claimed_true" to tfAudit.contradictingFalseClaimedTrue.joinToString(", "),
+                        "missing_false_items" to tfAudit.missingFalseItems.joinToString(", "),
+                    ),
+                    expectedConditions = tfAudit.expectedFalseSummary,
+                    actualResult = context.solution.finalAnswer,
+                    supportingDetail = tfAudit.summaryMessage,
+                    provenance = "CrossStepConsistencyLayer",
+                    reliability = EvidenceReliability.INDEPENDENT_DETERMINISTIC,
+                    status = ConsolidatedVerificationStatus.INVALID,
+                    severity = VerificationSeverity.CRITICAL,
+                )
+            )
+        }
+
         if (evidence.isEmpty()) {
             evidence.add(
                 VerificationEvidence(
@@ -985,6 +1012,158 @@ object CrossStepConsistencyLayer {
             evidence = evidence,
             issues = issues,
             independentlyVerified = evidence.any { it.independentlyVerified && it.status == ConsolidatedVerificationStatus.VERIFIED },
+        )
+    }
+
+    data class TrueFalseAudit(
+        val isConsistent: Boolean,
+        val contradictingTrueClaimedFalse: List<Int>,
+        val contradictingFalseClaimedTrue: List<Int>,
+        val missingFalseItems: List<Int>,
+        val expectedFalseSummary: String,
+        val summaryMessage: String,
+    )
+
+    private val LEADING_ITEM_NUMBER_REGEX = Regex("^\\s*(?:Q\\s*)?\\(?(\\d{1,3})\\)?[.):\\-\\s]")
+    private val ARROW_VERDICT_REGEX = Regex(
+        "(?:->|→|←)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SEP_VERDICT_REGEX = Regex(
+        "(?::|—|–)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LEADING_VERDICT_REGEX = Regex(
+        "^\\s*(?:(?:Q\\s*)?\\(?\\d{1,3}\\)?[.):\\-\\s]+)?\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+        RegexOption.IGNORE_CASE,
+    )
+    private val FINAL_ANSWER_TF_CLAUSE_REGEX = Regex(
+        "(?:^|[\\s,;|(\\[])(?:ال)?(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?:\\s*(?:for|في|لـ|items?|are|statements?)?\\s*[:\\-]\\s*|\\s+(?:for|في)\\s+)(\\d+(?:\\s*-\\s*\\d+)?(?:\\s*(?:,|and|و)\\s*\\d+(?:\\s*-\\s*\\d+)?)*)(?=\\s*(?:$|[.;|)\\]\\n]|(?:,|and|و)?\\s*(?:ال)?(?:true|false|صح|صحيح|صواب|خطأ|خاطئ)(?:\\s*[:\\-]|\\s+(?:for|في)\\b)))",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RANGE_OR_SINGLE_NUM_REGEX = Regex("(\\d+)(?:\\s*-\\s*(\\d+))?")
+
+    private fun normalizeDigits(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            when (ch) {
+                in '\u0660'..'\u0669' -> sb.append(('0' + (ch - '\u0660')))
+                in '\u06F0'..'\u06F9' -> sb.append(('0' + (ch - '\u06F0')))
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parseVerdictToken(token: String): Boolean? = when (token.lowercase(Locale.ROOT)) {
+        "true", "صح", "صحيح", "صواب" -> true
+        "false", "خطأ", "خاطئ" -> false
+        else -> null
+    }
+
+    private fun isArabicText(text: String): Boolean =
+        text.any { it in '\u0600'..'\u06FF' }
+
+    fun detectTrueFalseDiscrepancies(
+        steps: List<String>,
+        finalAnswer: String,
+    ): TrueFalseAudit? {
+        if (steps.size < 2 || finalAnswer.isBlank()) return null
+
+        val stepVerdicts = linkedMapOf<Int, Boolean>()
+        steps.forEachIndexed { idx, rawStep ->
+            val step = normalizeDigits(rawStep.trim())
+            val arrowMatch = ARROW_VERDICT_REGEX.find(step)
+            val sepMatch = if (arrowMatch == null) SEP_VERDICT_REGEX.find(step) else null
+            val leadMatch = if (arrowMatch == null && sepMatch == null) LEADING_VERDICT_REGEX.find(step) else null
+            val verdictToken = (arrowMatch ?: sepMatch ?: leadMatch)?.groupValues?.getOrNull(1) ?: return@forEachIndexed
+            val verdict = parseVerdictToken(verdictToken) ?: return@forEachIndexed
+
+            val explicitNum = LEADING_ITEM_NUMBER_REGEX.find(step)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val itemNum = if (explicitNum != null && explicitNum in 1..200) explicitNum else idx + 1
+            stepVerdicts[itemNum] = verdict
+        }
+
+        if (stepVerdicts.size < 2) return null
+
+        val normalizedFinal = normalizeDigits(finalAnswer)
+            .replace('،', ',')
+            .replace('؛', ';')
+            .replace('–', '-')
+            .replace('—', '-')
+
+        val claimedFalse = linkedSetOf<Int>()
+        val claimedTrue = linkedSetOf<Int>()
+        var hasFalseClaim = false
+        var hasTrueClaim = false
+
+        FINAL_ANSWER_TF_CLAUSE_REGEX.findAll(normalizedFinal).forEach { match ->
+            val verdict = parseVerdictToken(match.groupValues[1]) ?: return@forEach
+            val numsSegment = match.groupValues[2]
+            val parsedNums = mutableListOf<Int>()
+            RANGE_OR_SINGLE_NUM_REGEX.findAll(numsSegment).forEach { nm ->
+                val start = nm.groupValues[1].toIntOrNull() ?: return@forEach
+                val end = nm.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }?.toIntOrNull()
+                if (end != null && end >= start && end - start <= 100) {
+                    for (n in start..end) {
+                        if (n > 0) parsedNums.add(n)
+                    }
+                } else if (start > 0) {
+                    parsedNums.add(start)
+                }
+            }
+            if (parsedNums.isNotEmpty()) {
+                if (verdict) {
+                    hasTrueClaim = true
+                    claimedTrue.addAll(parsedNums)
+                } else {
+                    hasFalseClaim = true
+                    claimedFalse.addAll(parsedNums)
+                }
+            }
+        }
+
+        if (!hasFalseClaim && !hasTrueClaim) return null
+
+        val contradictingTrueClaimedFalse = claimedFalse.filter { stepVerdicts[it] == true }.sorted()
+        val contradictingFalseClaimedTrue = claimedTrue.filter { stepVerdicts[it] == false }.sorted()
+        val expectedFalse = stepVerdicts.filterValues { !it }.keys.sorted()
+        val missingFalseItems = if (hasFalseClaim) expectedFalse.filter { it !in claimedFalse } else emptyList()
+
+        val arabicMode = isArabicText(finalAnswer) || steps.any { isArabicText(it) }
+        val expectedSummary = if (expectedFalse.isEmpty()) {
+            if (arabicMode) "جميع العبارات صحيحة." else "All statements are True."
+        } else {
+            if (arabicMode) "خطأ: ${expectedFalse.joinToString("، ")}" else "False for ${expectedFalse.joinToString(", ")}."
+        }
+
+        val isConsistent = contradictingTrueClaimedFalse.isEmpty() &&
+            contradictingFalseClaimedTrue.isEmpty() &&
+            missingFalseItems.isEmpty()
+
+        val details = mutableListOf<String>()
+        if (contradictingTrueClaimedFalse.isNotEmpty()) {
+            details.add("Step(s) ${contradictingTrueClaimedFalse.joinToString(", ")} marked True in derivation but listed as False in final answer.")
+        }
+        if (contradictingFalseClaimedTrue.isNotEmpty()) {
+            details.add("Step(s) ${contradictingFalseClaimedTrue.joinToString(", ")} marked False in derivation but listed as True in final answer.")
+        }
+        if (missingFalseItems.isNotEmpty()) {
+            details.add("False step(s) ${missingFalseItems.joinToString(", ")} omitted from final answer summary.")
+        }
+        val summaryMessage = if (isConsistent) {
+            "True/False final answer matches step-by-step verdicts."
+        } else {
+            "True/False mismatch: ${details.joinToString(" ")} Expected: $expectedSummary"
+        }
+
+        return TrueFalseAudit(
+            isConsistent = isConsistent,
+            contradictingTrueClaimedFalse = contradictingTrueClaimedFalse,
+            contradictingFalseClaimedTrue = contradictingFalseClaimedTrue,
+            missingFalseItems = missingFalseItems,
+            expectedFalseSummary = expectedSummary,
+            summaryMessage = summaryMessage,
         )
     }
 }

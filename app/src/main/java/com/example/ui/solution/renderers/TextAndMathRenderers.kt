@@ -33,6 +33,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -53,8 +57,40 @@ import com.example.ui.solution.SolutionBlock
 import com.example.ui.theme.ArabicFontFamily
 import com.example.ui.theme.BodyFontFamily
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.containsArabic
 
 private val INLINE_SPAN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`)")
+private val TRUE_FALSE_ITEM_REGEX = Regex(
+    "^(.+?)\\s*(?:->|→|←)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)\\s*\\*{0,2}(?:\\s*\\((.*)\\)|\\s*[:—–\\-]\\s*(.*))?\\s*$",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+
+private data class ParsedTrueFalseItem(
+    val statement: String,
+    val badgeLabel: String,
+    val isTrue: Boolean,
+    val explanation: String,
+)
+
+private fun parseTrueFalseListItem(item: String): ParsedTrueFalseItem? {
+    val match = TRUE_FALSE_ITEM_REGEX.matchEntire(item.trim()) ?: return null
+    val statement = match.groupValues[1].trim()
+    val rawVerdict = match.groupValues[2].trim()
+    val isTrue = when (rawVerdict.lowercase()) {
+        "true", "صح", "صحيح", "صواب" -> true
+        "false", "خطأ", "خاطئ" -> false
+        else -> return null
+    }
+    val explanation = (match.groupValues.getOrNull(3).orEmpty().ifBlank {
+        match.groupValues.getOrNull(4).orEmpty()
+    }).trim()
+    return ParsedTrueFalseItem(
+        statement = statement,
+        badgeLabel = rawVerdict,
+        isTrue = isTrue,
+        explanation = explanation,
+    )
+}
 
 internal fun BlockDirection.toLayoutDirection(): LayoutDirection =
     if (this == BlockDirection.RTL) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -189,46 +225,121 @@ fun ListBlockView(
                 )
             }
             block.items.forEachIndexed { idx, item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    if (block.ordered) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(6.dp),
-                        ) {
-                            Text(
-                                text = "${idx + 1}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                val itemDirection = if (containsArabic(item)) BlockDirection.RTL else BlockDirection.LTR
+                val itemFontFamily = itemDirection.textFontFamily()
+                val tfParsed = remember(item) { parseTrueFalseListItem(item) }
+                CompositionLocalProvider(LocalLayoutDirection provides itemDirection.toLayoutDirection()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        if (block.ordered) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = "${idx + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 8.dp)
+                                    .size(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(MaterialTheme.colorScheme.primary)
                             )
                         }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 8.dp)
-                                .size(6.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(MaterialTheme.colorScheme.primary)
-                        )
+                        if (tfParsed != null) {
+                            val badgeBg = if (tfParsed.isTrue) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer
+                            }
+                            val badgeFg = if (tfParsed.isTrue) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    SafeMathText(
+                                        text = tfParsed.statement,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = itemFontFamily,
+                                            lineHeight = 22.sp,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        direction = itemDirection,
+                                        enableMarkdown = true,
+                                        codeBackground = codeBg,
+                                        codeColor = codeColor,
+                                        selectable = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Surface(
+                                        color = badgeBg,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.testTag(
+                                            if (tfParsed.isTrue) "tf_badge_true_$idx" else "tf_badge_false_$idx"
+                                        ),
+                                    ) {
+                                        Text(
+                                            text = tfParsed.badgeLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = if (containsArabic(tfParsed.badgeLabel)) ArabicFontFamily else BodyFontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = badgeFg,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                                if (tfParsed.explanation.isNotBlank()) {
+                                    SafeMathText(
+                                        text = tfParsed.explanation,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = itemFontFamily,
+                                            lineHeight = 18.sp,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        direction = itemDirection,
+                                        enableMarkdown = true,
+                                        codeBackground = codeBg,
+                                        codeColor = codeColor,
+                                        selectable = true,
+                                    )
+                                }
+                            }
+                        } else {
+                            SafeMathText(
+                                text = item,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = itemFontFamily,
+                                    lineHeight = 22.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                direction = itemDirection,
+                                enableMarkdown = true,
+                                codeBackground = codeBg,
+                                codeColor = codeColor,
+                                selectable = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
-                    SafeMathText(
-                        text = item,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = fontFamily,
-                            lineHeight = 22.sp,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        direction = block.direction,
-                        enableMarkdown = true,
-                        codeBackground = codeBg,
-                        codeColor = codeColor,
-                        selectable = true,
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
@@ -276,17 +387,22 @@ fun CalloutBlockView(
                 .clip(RoundedCornerShape(12.dp))
                 .background(container)
                 .padding(12.dp)
+                .drawBehind {
+                    val barWidthPx = 4.dp.toPx()
+                    val radiusPx = 2.dp.toPx()
+                    val x = if (layoutDirection == LayoutDirection.Rtl) size.width - barWidthPx else 0f
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(x, 0f),
+                        size = Size(barWidthPx, size.height),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    )
+                }
+                .padding(start = 14.dp)
                 .testTag("solution_block_callout"),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.Top
         ) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(accent)
-            )
             Icon(
                 imageVector = icon,
                 contentDescription = block.variant.key,

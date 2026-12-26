@@ -315,4 +315,41 @@ class AdaptiveSolutionRenderersTest {
         composeTestRule.onNodeWithText("Check units.").assertIsDisplayed()
         composeTestRule.onNodeWithText("Preserved custom content").assertIsDisplayed()
     }
+
+    @Test
+    fun trueFalseListBlock_rendersVerdictBadgesAndExplanations() {
+        val registry = createDefaultSolutionBlockRegistry()
+
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                Column {
+                    registry.RenderBlock(
+                        SolutionBlock.ListBlock(
+                            items = listOf(
+                                "Statement A → True (Valid reason)",
+                                "Statement B -> False (Wrong claim)",
+                                "العبارة الثالثة ← صح (تفسير عربي)",
+                                "العبارة الرابعة ← خطأ (سبب آخر)",
+                            ),
+                            ordered = true,
+                            direction = BlockDirection.LTR,
+                        )
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithText("Statement A").assertIsDisplayed()
+        composeTestRule.onNodeWithText("True").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Valid reason").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Statement B").assertIsDisplayed()
+        composeTestRule.onNodeWithText("False").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Wrong claim").assertIsDisplayed()
+        composeTestRule.onNodeWithText("العبارة الثالثة").assertIsDisplayed()
+        composeTestRule.onNodeWithText("صح").assertIsDisplayed()
+        composeTestRule.onNodeWithText("تفسير عربي").assertIsDisplayed()
+        composeTestRule.onNodeWithText("العبارة الرابعة").assertIsDisplayed()
+        composeTestRule.onNodeWithText("خطأ").assertIsDisplayed()
+        composeTestRule.onNodeWithText("سبب آخر").assertIsDisplayed()
+    }
 }

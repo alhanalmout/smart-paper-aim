@@ -32,6 +32,7 @@ import com.example.tools.ToolRegistry
 import com.example.tools.ToolSchema
 import com.example.tools.ToolTypedValue
 import com.example.verification.CandidateSolution
+import com.example.verification.CrossStepConsistencyLayer
 import com.example.verification.DefaultDomainVerifierRegistryFactory
 import com.example.verification.DomainVerifier
 import com.example.verification.DomainVerifierResult
@@ -46,6 +47,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -821,5 +823,79 @@ class UniversalVerificationAndCorrectionTest {
         assertEquals(ConsolidatedVerificationStatus.INVALID, report.overallStatus)
         assertTrue(report.claimResults.any { it.label.contains("12 - 60") && it.expectedValue == "-48" })
     }
-}
 
+    @Test
+    fun trueFalseAudit_22ItemScreenshotContradictionAndMissing_flaggedInvalid() {
+        val falseItems = setOf(3, 4, 5, 7, 9, 10, 12, 14, 15, 20, 21, 22)
+        val steps = (1..22).map { n ->
+            val verdict = if (n in falseItems) "False" else "True"
+            "$n. Statement $n → $verdict (Reason for item $n)"
+        }
+        val finalAnswer = "False for 3, 5, 6, 7, 12, 14, 15, 22."
+        val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(steps, finalAnswer)
+        assertNotNull(audit)
+        assertFalse(audit!!.isConsistent)
+        assertEquals(listOf(6), audit.contradictingTrueClaimedFalse)
+        assertEquals(emptyList<Int>(), audit.contradictingFalseClaimedTrue)
+        assertEquals(listOf(4, 9, 10, 20, 21), audit.missingFalseItems)
+        assertEquals("False for 3, 4, 5, 7, 9, 10, 12, 14, 15, 20, 21, 22.", audit.expectedFalseSummary)
+
+        val ctx = coordinator.buildContext(
+            problemInput = ProblemInput(problemText = "Evaluate statements 1-22 as True or False."),
+            solution = CandidateSolution(
+                questionText = "Evaluate statements 1-22 as True or False.",
+                steps = steps,
+                finalAnswer = finalAnswer,
+            ),
+        )
+        val outcome = CrossStepConsistencyLayer.verify(ctx, emptyList(), emptyList())
+        assertEquals(ConsolidatedVerificationStatus.INVALID, outcome.status)
+        assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_tf_contradiction" })
+    }
+
+    @Test
+    fun trueFalseAudit_consistentSummary_passesWithoutErrors() {
+        val falseItems = setOf(3, 4, 5, 7, 9, 10, 12, 14, 15, 20, 21, 22)
+        val steps = (1..22).map { n ->
+            val verdict = if (n in falseItems) "False" else "True"
+            "$n. Statement $n → $verdict"
+        }
+        val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(
+            steps = steps,
+            finalAnswer = "False for 3, 4, 5, 7, 9, 10, 12, 14, 15, 20, 21, 22.",
+        )
+        assertNotNull(audit)
+        assertTrue(audit!!.isConsistent)
+    }
+
+    @Test
+    fun trueFalseAudit_arabicNumeralsAndRange_detectsContradiction() {
+        val steps = listOf(
+            "١. الحاسب المدمج له غرض محدد ← صح",
+            "٢. الذاكرة المؤقتة أبطأ من القرص الصلب ← خطأ",
+            "٣. النظام المدمج يحتاج دائمًا شاشة كبيرة ← خطأ",
+            "٤. وحدة المعالجة المركزية تنفذ التعليمات ← صح",
+        )
+        val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(
+            steps = steps,
+            finalAnswer = "خطأ: ٢-٣، ٤",
+        )
+        assertNotNull(audit)
+        assertFalse(audit!!.isConsistent)
+        assertEquals(listOf(4), audit.contradictingTrueClaimedFalse)
+        assertEquals(emptyList<Int>(), audit.missingFalseItems)
+    }
+
+    @Test
+    fun trueFalseAudit_proseFalsePositiveGuard_returnsNull() {
+        val steps = listOf(
+            "1. Premise A holds → True",
+            "2. Premise B fails → False",
+        )
+        val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(
+            steps = steps,
+            finalAnswer = "This theorem is true for 2 reasons.",
+        )
+        assertNull(audit)
+    }
+}

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DocumentScanner
@@ -29,7 +31,9 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -52,6 +56,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -130,11 +138,21 @@ fun ResultsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Solution Results",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onBackground
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Solution Results",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Start,
+                modifier = Modifier.fillMaxWidth()
+            )
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+        }
 
         if (isAutoSyncing || pendingCloudCount > 0) {
             Surface(
@@ -292,6 +310,7 @@ fun PaperSolutionDetailContent(
 
     LazyColumn(
         modifier = modifier.testTag("results_lazy_column"),
+        contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(key = "header_${paper.id}") {
@@ -628,6 +647,15 @@ private fun QuestionVerificationBanner(
         ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> MaterialTheme.colorScheme.onTertiaryContainer
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+    val statusIcon = when (summary.overallStatus) {
+        ConsolidatedVerificationStatus.VERIFIED -> Icons.Rounded.CheckCircle
+        ConsolidatedVerificationStatus.INVALID -> Icons.Rounded.ErrorOutline
+        ConsolidatedVerificationStatus.INSUFFICIENT_DATA -> Icons.Rounded.WarningAmber
+        else -> Icons.Rounded.Info
+    }
+    val findingsToShow = remember(summary.invalidFindings) {
+        summary.invalidFindings.take(3)
+    }
     Surface(
         color = badgeColor,
         shape = RoundedCornerShape(10.dp),
@@ -637,13 +665,24 @@ private fun QuestionVerificationBanner(
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Text(
-                text = "Verification: ${summary.statusLabel}",
-                style = MaterialTheme.typography.labelMedium,
-                color = badgeTextColor,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = statusIcon,
+                    contentDescription = null,
+                    tint = badgeTextColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Verification: ${summary.statusLabel}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = badgeTextColor,
+                )
+            }
             if (summary.hasSevereVisualUncertainty) {
                 Text(
                     text = "Visual uncertainty detected — image accuracy is not independently verified.",
@@ -658,19 +697,21 @@ private fun QuestionVerificationBanner(
                     color = badgeTextColor,
                 )
             }
-            if (summary.invalidFindings.isNotEmpty()) {
+            findingsToShow.forEach { finding ->
                 Text(
-                    text = summary.invalidFindings.first(),
+                    text = finding,
                     style = MaterialTheme.typography.bodySmall,
                     color = badgeTextColor,
                 )
             }
-            val showExplanation = (summary.overallStatus == ConsolidatedVerificationStatus.PARTIALLY_VERIFIED ||
-                summary.overallStatus == ConsolidatedVerificationStatus.UNVERIFIED) &&
-                summary.statusExplanation.isNotBlank() &&
-                summary.invalidFindings.isEmpty() &&
-                summary.missingDataFindings.isEmpty() &&
-                !summary.statusExplanation.equals("Restored from saved verification metadata.", ignoreCase = true)
+            val showExplanation = summary.statusExplanation.isNotBlank() &&
+                !summary.statusExplanation.equals("Restored from saved verification metadata.", ignoreCase = true) &&
+                findingsToShow.none { it.equals(summary.statusExplanation, ignoreCase = true) } &&
+                (
+                    summary.overallStatus == ConsolidatedVerificationStatus.PARTIALLY_VERIFIED ||
+                        summary.overallStatus == ConsolidatedVerificationStatus.UNVERIFIED ||
+                        (summary.invalidFindings.isEmpty() && summary.missingDataFindings.isEmpty())
+                    )
             if (showExplanation) {
                 Text(
                     text = summary.statusExplanation,
@@ -798,24 +839,32 @@ private fun QuestionSolutionCard(
                     direction = if (isRtl) BlockDirection.RTL else BlockDirection.LTR,
                 )
 
-                // Highlighted Final Answer block with crisp start bar
+                // Highlighted Final Answer block with crisp full-height start bar
+                val classicAccentColor = MaterialTheme.colorScheme.secondary
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f))
-                        .padding(12.dp),
+                        .padding(12.dp)
+                        .drawBehind {
+                            val barWidthPx = 4.dp.toPx()
+                            val radiusPx = 2.dp.toPx()
+                            val x = if (layoutDirection == LayoutDirection.Rtl) size.width - barWidthPx else 0f
+                            drawRoundRect(
+                                color = classicAccentColor,
+                                topLeft = Offset(x, 0f),
+                                size = Size(barWidthPx, size.height),
+                                cornerRadius = CornerRadius(radiusPx, radiusPx),
+                            )
+                        }
+                        .padding(start = 14.dp),
                     verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(4.dp)
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(MaterialTheme.colorScheme.secondary)
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Text(
                             text = if (isRtl) "الإجابة النهائية" else "FINAL ANSWER",
                             style = MaterialTheme.typography.labelSmall,
@@ -1018,22 +1067,28 @@ private fun IntelligentQuestionSolutionCard(
                 )
 
                 if (displayFinalAnswer.isNotBlank()) {
+                    val intelligentAccentColor = MaterialTheme.colorScheme.secondary
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f))
-                            .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                            .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp)
+                            .drawBehind {
+                                val barWidthPx = 4.dp.toPx()
+                                val radiusPx = 2.dp.toPx()
+                                val x = if (layoutDirection == LayoutDirection.Rtl) size.width - barWidthPx else 0f
+                                drawRoundRect(
+                                    color = intelligentAccentColor,
+                                    topLeft = Offset(x, 0f),
+                                    size = Size(barWidthPx, size.height),
+                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                )
+                            }
+                            .padding(start = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(4.dp)
-                                .height(28.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(MaterialTheme.colorScheme.secondary)
-                        )
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
