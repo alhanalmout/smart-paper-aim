@@ -144,9 +144,16 @@ fun SafeMathText(
 
     CompositionLocalProvider(LocalLayoutDirection provides resolvedDirection.toLayoutDirection()) {
         if (!MathExpressionParser.containsPotentialMath(segments)) {
-            val formatted = remember(text, enableMarkdown, codeBackground, codeColor) {
+            val plainText = remember(segments, text) {
+                if (segments.isEmpty()) {
+                    text
+                } else {
+                    segments.joinToString("") { (it as? MathSegment.PlainText)?.text.orEmpty() }
+                }
+            }
+            val formatted = remember(plainText, enableMarkdown, codeBackground, codeColor) {
                 if (enableMarkdown) {
-                    formatInlineMarkdown(text, codeBackground, codeColor)
+                    formatInlineMarkdown(plainText, codeBackground, codeColor)
                 } else {
                     null
                 }
@@ -161,7 +168,7 @@ fun SafeMathText(
                     )
                 } else {
                     Text(
-                        text = text,
+                        text = plainText,
                         style = style,
                         color = color,
                         modifier = modifier,

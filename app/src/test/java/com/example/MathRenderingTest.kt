@@ -479,4 +479,69 @@ class MathRenderingTest {
         assertEquals(1, parseCalls.get())
         assertSame(initialParsed, latestParsedMap[0])
     }
+
+    // 14. Regression test for user-reported screenshot: numeric/hex literals wrapped in $...$
+    // must NOT retain raw '$' signs and must NOT cross-pair across prose like ", Hexadecimal:" or ", and to hexadecimal is".
+    @Test
+    fun scenario14_radixConversionInlineDollars_renderCleanlyWithoutRawDollarsOrCrossPairProseMangling() {
+        val questionText = "Convert the following numbers from the given base to the bases indicated:\n" +
+            "(a) decimal \$225.225\$ to binary, octal, and hexadecimal.\n" +
+            "(b) binary \$11010111.110\$ to decimal, octal, and hexadecimal.\n" +
+            "(c) octal \$623.77\$ to decimal, binary, and hexadecimal.\n" +
+            "(d) hexadecimal \$2AC5.D\$ to decimal, octal, and binary."
+        val finalAnswer = "(a) Binary: \$11100001.00111\$, Octal: \$341.162\$, Hexadecimal: \$E1.39\$\n" +
+            "(b) Decimal: \$215.75\$, Octal: \$327.6\$, Hexadecimal: \$D7.C\$\n" +
+            "(c) Decimal: \$403.984375\$, Binary: \$110010011.11111\$, Hexadecimal: \$193.FC\$\n" +
+            "(d) Decimal: \$10949.8125\$, Octal: \$25275.4\$, Binary: \$101010110101.1101\$"
+        val step2 = "For part (b), binary \$11010111.110\$ to decimal is \$215.75\$, to octal is \$327.6\$, and to hexadecimal is \$D7.C\$."
+
+        val expectedQuestion = questionText.replace("$", "")
+        val expectedAnswer = finalAnswer.replace("$", "")
+        val expectedStep2 = step2.replace("$", "")
+
+        val qSegs = MathExpressionParser.segmentTextWithMath(questionText)
+        assertFalse(MathExpressionParser.containsPotentialMath(qSegs))
+        assertEquals(expectedQuestion, qSegs.joinToString("") { (it as MathSegment.PlainText).text })
+
+        val aSegs = MathExpressionParser.segmentTextWithMath(finalAnswer)
+        assertFalse(MathExpressionParser.containsPotentialMath(aSegs))
+        assertEquals(expectedAnswer, aSegs.joinToString("") { (it as MathSegment.PlainText).text })
+
+        val s2Segs = MathExpressionParser.segmentTextWithMath(step2)
+        assertFalse(MathExpressionParser.containsPotentialMath(s2Segs))
+        assertEquals(expectedStep2, s2Segs.joinToString("") { (it as MathSegment.PlainText).text })
+
+        // Verify broken unbalanced '$' still does not swallow prose into math mode
+        val broken = "Octal: \$341.162, Hexadecimal: \$E1.39\$"
+        val brokenSegs = MathExpressionParser.segmentTextWithMath(broken)
+        assertFalse(MathExpressionParser.containsPotentialMath(brokenSegs))
+        assertEquals("Octal: \$341.162, Hexadecimal: E1.39", brokenSegs.joinToString("") { (it as MathSegment.PlainText).text })
+
+        // Verify algebraic variables and subscripts stay InlineMath
+        val algebraSegs = MathExpressionParser.segmentTextWithMath("Convert \$225_{10}\$ and solve for \$a\$ with \$2a\$")
+        assertEquals(3, algebraSegs.filterIsInstance<MathSegment.InlineMath>().size)
+
+        // Verify Compose UI actually renders clean unwrapped text (fast path must not echo raw '$')
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                Column {
+                    SafeMathText(
+                        text = step2,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("radix_step2"),
+                    )
+                    SafeMathText(
+                        text = finalAnswer,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("radix_answer"),
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText(expectedStep2).assertIsDisplayed()
+        composeTestRule.onNodeWithText(expectedAnswer).assertIsDisplayed()
+    }
 }

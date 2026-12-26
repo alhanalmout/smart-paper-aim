@@ -85,6 +85,11 @@ object MathExpressionParser {
     private val RIGHT_CMD_REGEX = Regex("""\\right(?![a-zA-Z])""")
     private val BEGIN_ENV_REGEX = Regex("""\\begin\{([A-Za-z0-9*]+)\}""")
     private val END_ENV_REGEX = Regex("""\\end\{([A-Za-z0-9*]+)\}""")
+    private val PLAIN_NUMERIC_LITERAL_REGEX = Regex("""^(?:\d+(?:\.\d+)*|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$""")
+    private val HEX_RADIX_LITERAL_REGEX = Regex("""^(?=[0-9A-F.]*\d)[0-9A-F]+(?:\.[0-9A-F]+)?$""")
+    private val TEXT_COMMAND_REGEX = Regex("""\\(?:text|mathrm|textbf|textit|textrm|operatorname)\{[^{}]*\}""")
+    private val PROSE_SPAN_REGEX = Regex("""(?:[A-Za-z]{2,}\s+[A-Za-z]{2,}|\d+\s+[A-Za-z]{2,}|[A-Za-z]{2,}\s+\d+)""")
+    private val MATH_OPERATOR_OR_SCRIPT_CHARS = charArrayOf('\\', '^', '_', '=', '<', '>', '+', '-', '*', '×', '÷', '±')
 
     fun stripMathDelimiters(raw: String): String {
         var current = raw.trim()
@@ -322,21 +327,27 @@ object MathExpressionParser {
                 }
             }
 
-            // 7. Inline math $...$ (currency-safe)
+            // 7. Inline math $...$ (currency-safe and cross-pair prose-safe)
             if (ch == '$' && !isEscapedAt(raw, i) && !(i + 1 < raw.length && raw[i + 1] == '$')) {
                 val close = findClosingSingleDollarSameLine(raw, i + 1)
                 if (close != -1) {
                     val rawInner = raw.substring(i + 1, close)
                     val trimmedInner = rawInner.trim()
                     val charAfterClose = raw.getOrNull(close + 1)
-                    if (trimmedInner.isNotEmpty() && !looksLikeCurrency(rawInner, charAfterClose)) {
-                        flushPlainText()
-                        result.add(
-                            MathSegment.InlineMath(
-                                latex = trimmedInner,
-                                rawOriginal = raw.substring(i, close + 1),
+                    if (trimmedInner.isNotEmpty() && !isInvalidSingleDollarMath(rawInner, charAfterClose)) {
+                        if (isPlainNumericOrRadixLiteral(trimmedInner)) {
+                            // Unwrap redundant $...$ around plain numbers / uppercase hex literals
+                            // so they render cleanly in upright body font without raw '$' symbols.
+                            textBuffer.append(trimmedInner)
+                        } else {
+                            flushPlainText()
+                            result.add(
+                                MathSegment.InlineMath(
+                                    latex = trimmedInner,
+                                    rawOriginal = raw.substring(i, close + 1),
+                                )
                             )
-                        )
+                        }
                         i = close + 1
                         continue
                     }
@@ -527,25 +538,40 @@ object MathExpressionParser {
         return -1
     }
 
-    private fun looksLikeCurrency(rawInner: String, charAfterClose: Char?): Boolean {
+    private fun isInvalidSingleDollarMath(rawInner: String, charAfterClose: Char?): Boolean {
         if (charAfterClose != null && charAfterClose.isDigit()) return true
         val trimmed = rawInner.trim()
         if (trimmed.isEmpty()) return true
-        if (rawInner.first().isWhitespace() && !trimmed.contains('\\') && !trimmed.contains('^') && !trimmed.contains('_')) {
+        // Reject leading prose punctuation followed by whitespace (cross-pair capture between two $...$ spans)
+        if (rawInner.startsWith(", ") || rawInner.startsWith("; ") || rawInner.startsWith(": ")) return true
+        // Standard inline-math rule: disallow whitespace immediately after opening '$' or before closing '$'
+        // unless the inner text has explicit LaTeX/math structure and is not a prose span.
+        val hasOuterWhitespace = rawInner.first().isWhitespace() || rawInner.last().isWhitespace()
+        val strippedTextCmds = TEXT_COMMAND_REGEX.replace(trimmed, " ")
+        val hasMathSyntax = MATH_OPERATOR_OR_SCRIPT_CHARS.any { it in strippedTextCmds }
+        if (hasOuterWhitespace) {
+            val strongLatex = '\\' in trimmed || '^' in trimmed || '_' in trimmed || '=' in trimmed
+            if (!strongLatex || (!hasMathSyntax && PROSE_SPAN_REGEX.containsMatchIn(strippedTextCmds))) {
+                return true
+            }
+            if (rawInner.last().isWhitespace() && !trimmed.contains('\\')) {
+                return true
+            }
+        }
+        // Reject multi-word prose spans (including currency spans like "50 and shipping is")
+        // that contain no LaTeX commands or math operators.
+        if (!hasMathSyntax && PROSE_SPAN_REGEX.containsMatchIn(strippedTextCmds)) {
             return true
         }
-        if (trimmed.first().isDigit()) {
-            val hasLatexOrScript = trimmed.contains('\\') || trimmed.contains('^') ||
-                trimmed.contains('_') || trimmed.contains('=') || trimmed.contains('<') ||
-                trimmed.contains('>') || trimmed.contains('+') || trimmed.contains('*')
-            if (!hasLatexOrScript) {
-                val hasProseWord = Regex("""[A-Za-z]{2,}""").containsMatchIn(trimmed)
-                val onlyDigitsCommasDots = Regex("""^[\d,.]+$""").matches(trimmed)
-                if (hasProseWord || onlyDigitsCommasDots) return true
-            }
+        // Reject trailing comma/semicolon directly on a digit (e.g. "$50,$x$")
+        if (trimmed.first().isDigit() && !hasMathSyntax && (trimmed.endsWith(',') || trimmed.endsWith(';'))) {
+            return true
         }
         return false
     }
+
+    private fun isPlainNumericOrRadixLiteral(trimmed: String): Boolean =
+        PLAIN_NUMERIC_LITERAL_REGEX.matches(trimmed) || HEX_RADIX_LITERAL_REGEX.matches(trimmed)
 
     private fun matchBareLatexCommandSpan(text: String, start: Int): Int? {
         if (start + 1 >= text.length || !text[start + 1].isLetter()) return null

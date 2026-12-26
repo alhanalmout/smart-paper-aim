@@ -271,6 +271,28 @@ class DomainIntelligenceEnginesTest {
         assertTrue(res.candidateMethodologies.any { it.methodId == "discrete_formal_proof" && it.selected })
     }
 
+    @Test
+    fun digitalLogicEngine_doesNotFlagRadixConversionAsMissingSignedBitWidth_butFlagsBinaryArithmetic() {
+        val engine = DigitalLogicDiscreteMathIntelligenceEngine()
+        val radix = understand(
+            "Convert the following numbers from the given base to the bases indicated: " +
+                "(a) decimal 225.225 to binary, octal, and hexadecimal. " +
+                "(b) binary 11010111.110 to decimal, octal, and hexadecimal."
+        )
+        val radixRes = engine.analyze(radix)
+        assertTrue(
+            "Base conversion should not demand signed/unsigned or bit-width: ${radixRes.missingInformation}",
+            radixRes.missingInformation.isEmpty(),
+        )
+
+        val arith = understand("Add the binary numbers 1011 and 1101 and check for overflow.")
+        val arithRes = engine.analyze(arith)
+        assertTrue(
+            "Binary arithmetic without signed/unsigned/bit-width should still report missing info",
+            arithRes.missingInformation.any { it.contains("Signed vs unsigned", ignoreCase = true) },
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 7. Computer Networks Engine
     // -------------------------------------------------------------------------

@@ -203,7 +203,13 @@ class DigitalLogicDiscreteMathIntelligenceEngine : DomainIntelligenceEngine {
                 DomainStepBlueprint(3, "Verify Equivalence / Bounds", "Confirm consistency across all rows or boundary cases.", dependsOnOrders = listOf(2), expectedOutput = "verified_logic_output"),
             ),
             missingInformation = buildList {
-                if ("number_systems" in logicTopics && "binary" in lower && !Regex("\\b(?:signed|unsigned|complement|bits?)\\b").containsMatchIn(lower)) {
+                val involvesBinaryArithmetic = BINARY_ARITHMETIC_REGEX.containsMatchIn(lower)
+                val hasRepresentationSpec = REPRESENTATION_SPEC_REGEX.containsMatchIn(lower)
+                if ("number_systems" in logicTopics &&
+                    "binary" in lower &&
+                    involvesBinaryArithmetic &&
+                    !hasRepresentationSpec
+                ) {
                     add("Signed vs unsigned representation or bit-width not specified for binary arithmetic.")
                 }
             },
@@ -320,5 +326,9 @@ class DigitalLogicDiscreteMathIntelligenceEngine : DomainIntelligenceEngine {
 
     private companion object {
         private val BOOLEAN_VAR_REGEX = Regex("\\b([A-Z])\\b")
+        private val BINARY_ARITHMETIC_REGEX = Regex(
+            "\\b(?:add(?:ition)?|subtract(?:ion)?|multipl(?:y|ication)|divid(?:e|sion)|overflow|borrow|carry|arithmetic\\s+shift|twos?\\s+complement|2'?s\\s+complement|1'?s\\s+complement|signed\\s+range)\\b|[+\\-*/×÷]"
+        )
+        private val REPRESENTATION_SPEC_REGEX = Regex("\\b(?:signed|unsigned|complement|bits?)\\b")
     }
 }
