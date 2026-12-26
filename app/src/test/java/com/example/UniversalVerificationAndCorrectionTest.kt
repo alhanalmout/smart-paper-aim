@@ -775,4 +775,51 @@ class UniversalVerificationAndCorrectionTest {
         assertTrue(history.finalSolution.steps[1].contains("3000 m"))
         assertEquals(original.steps[1], "d = 300 m")
     }
+
+    @Test
+    fun binaryTwosComplementSubtraction_skipsFalseBase10ArithmeticError_whileCheckingDecimalSteps() {
+        val ctx = coordinator.buildContext(
+            problemInput = ProblemInput(
+                problemText = "Perform subtraction on the given unsigned binary numbers using 2's complement: (a) 11001 - 10010, (b) 1100 - 111100, (d) 1100011 - 10001."
+            ),
+            solution = CandidateSolution(
+                questionText = "Perform subtraction on the given unsigned binary numbers using 2's complement: (a) 11001 - 10010, (b) 1100 - 111100, (d) 1100011 - 10001.",
+                steps = listOf(
+                    "For (a) 11001 - 10010: 2's complement is 01110. Add: 11001 + 01110 = 12111. Discard carry-out to get 00111.",
+                    "For (b) 1100 - 111100: Pad minuend to 001100. 2's complement of 111100 is 000100. Add: 001100 + 000100 = 010000 (decimal check: 12 - 60 = -48).",
+                    "For (d) 1100011 - 10001: Add: 1100011 + 1101111 = 2201122. Discard carry-out to get 1000010.",
+                ),
+                finalAnswer = "(a) 00111, (b) -110000, (d) 1000010",
+            ),
+        )
+        val report = engine.verify(ctx)
+        assertTrue(
+            "Binary equations must not be mis-evaluated in base 10",
+            report.invalidFindings.none { it.contains("1200") || it.contains("001100 + 000100") || it.contains("11001 + 01110") || it.contains("1100011 + 1101111") },
+        )
+        assertTrue(
+            "Valid decimal check 12 - 60 = -48 should still be extracted and verified",
+            report.claimResults.any {
+                it.label.contains("12 - 60") &&
+                    it.actualValue?.toDoubleOrNull() == -48.0 &&
+                    it.status == ConsolidatedVerificationStatus.VERIFIED
+            },
+        )
+    }
+
+    @Test
+    fun decimalArithmeticError_insideBinaryProblem_isStillCaught() {
+        val ctx = coordinator.buildContext(
+            problemInput = ProblemInput(problemText = "Binary subtraction using 2's complement: 1100 - 111100."),
+            solution = CandidateSolution(
+                questionText = "Binary subtraction using 2's complement: 1100 - 111100.",
+                steps = listOf("Check in decimal: 12 - 60 = -40."),
+                finalAnswer = "-110000",
+            ),
+        )
+        val report = engine.verify(ctx)
+        assertEquals(ConsolidatedVerificationStatus.INVALID, report.overallStatus)
+        assertTrue(report.claimResults.any { it.label.contains("12 - 60") && it.expectedValue == "-48" })
+    }
 }
+

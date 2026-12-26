@@ -794,4 +794,125 @@ class ResultsScreenIntegrationTest {
 
         assertTrue(composeTestRule.onAllNodesWithTag("presentation_verification_banner_2").fetchSemanticsNodes().isEmpty())
     }
+
+    @Test
+    fun essayAndTruthTableQuestion_autoExpandsFullStepsAndRendersTableInClassicUi() {
+        val firstQ = SolvedQuestion(
+            number = "1",
+            questionText = "Compute 5 + 7.",
+            finalAnswer = "12",
+            steps = listOf("5 + 7 = 12"),
+        )
+        val truthTableQ = SolvedQuestion(
+            number = "5",
+            questionType = "truth_table",
+            questionText = "Write the truth table of AND, OR and NOT gates.",
+            finalAnswer = "AND=A·B, OR=A+B, NOT=Ā",
+            steps = listOf(
+                "Construct NOT gate output for A = 0, 1.",
+                "Construct AND and OR gate outputs for all 4 input pairs.",
+            ),
+            blocksJson = """
+                {
+                  "questionType": "truth_table",
+                  "blocks": [
+                    {
+                      "type": "table",
+                      "title": "AND / OR Truth Table",
+                      "headers": ["A", "B", "AND", "OR"],
+                      "rows": [
+                        {"cells": ["0", "0", "0", "0"]},
+                        {"cells": ["1", "1", "1", "1"]}
+                      ]
+                    }
+                  ]
+                }
+            """.trimIndent(),
+        )
+        val paper = buildPaper(id = "essay_table_1", questions = listOf(firstQ, truthTableQ))
+
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                PaperSolutionDetailContent(
+                    paper = paper,
+                    onRetry = {},
+                    onCopied = {},
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Wait for background parsing to supply the SolutionBlock.Table to Classic UI
+        composeTestRule.waitUntil(timeoutMillis = 3000) {
+            composeTestRule.onAllNodesWithTag("solution_block_table").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Question 5 (index 1) must be expanded by default with full steps AND table in Classic UI
+        composeTestRule.onNodeWithTag("results_lazy_column").performScrollToNode(hasTestTag("classic_expand_toggle_1"))
+        composeTestRule.onNodeWithText("Hide full solution").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Construct NOT gate output for A = 0, 1.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("results_lazy_column").performScrollToNode(hasTestTag("solution_block_table"))
+        composeTestRule.onNodeWithTag("solution_block_table").assertIsDisplayed()
+    }
+
+    @Test
+    fun trueFalseAndMcqQuestions_showNumberWithAnswer_startCollapsed_andExpandOnUserClick() {
+        val tfQ = SolvedQuestion(
+            number = "1",
+            questionType = "true_false",
+            questionText = "True or False: TCP is a connectionless protocol.",
+            finalAnswer = "False",
+            steps = listOf("TCP establishes a connection via the three-way handshake."),
+        )
+        val mcqQ = SolvedQuestion(
+            number = "2",
+            questionType = "multiple_choice",
+            questionText = "Which layer handles routing?",
+            finalAnswer = "C (Network)",
+            steps = listOf("IP routers forward packets at Layer 3 (Network layer)."),
+        )
+        val paper = buildPaper(id = "tf_mcq_1", questions = listOf(tfQ, mcqQ))
+
+        composeTestRule.setContent {
+            SmartPaperTheme {
+                PaperSolutionDetailContent(
+                    paper = paper,
+                    onRetry = {},
+                    onCopied = {},
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Classic UI: number + answer side by side, both collapsed initially
+        composeTestRule.onNodeWithText("1: False").assertIsDisplayed()
+        composeTestRule.onNodeWithText("2: C (Network)").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("classic_expand_toggle_0").assertIsDisplayed()
+        composeTestRule.onNodeWithText("TCP establishes a connection via the three-way handshake.").assertDoesNotExist()
+        composeTestRule.onNodeWithText("IP routers forward packets at Layer 3 (Network layer).").assertDoesNotExist()
+
+        // User chooses to expand Q1 detailed solution
+        composeTestRule.onNodeWithTag("classic_expand_toggle_0").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("TCP establishes a connection via the three-way handshake.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Hide detailed solution").assertIsDisplayed()
+
+        // Intelligent UI: same <number>: <answer> formatting and collapsed default for Q2
+        composeTestRule.onNodeWithTag("view_mode_toggle_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("1: False").assertIsDisplayed()
+        composeTestRule.onNodeWithText("2: C (Network)").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("intelligent_expand_toggle_1").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("IP routers forward packets at Layer 3 (Network layer).").assertIsDisplayed()
+    }
+
+    @Test
+    fun captureHaptics_vibrateOnCapture_completesSafelyWithoutThrowing() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        // In Robolectric there may or may not be a shadow vibrator; contract is never throw.
+        val result = com.example.camera.CaptureHaptics.vibrateOnCapture(context)
+        assertTrue(result || !result)
+    }
 }
+

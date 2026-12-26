@@ -69,6 +69,7 @@ import kotlin.random.Random
 fun SessionSettingsScreen(
     viewModel: SmartPaperViewModel,
     onOpenDiagnostics: () -> Unit = {},
+    onRequestSignIn: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -515,45 +516,75 @@ fun SessionSettingsScreen(
             }
         }
 
-        // Account & Sign Out
+        // Account & Sign Out / Sign In
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(18.dp),
             tonalElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            if (viewModel.isLocalMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
-                        text = currentUser?.displayName ?: "Signed-in Account",
+                        text = stringResource(R.string.local_mode_account_title),
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        text = currentUser?.email ?: viewModel.currentUserId,
+                        text = stringResource(R.string.local_mode_account_body),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Button(
+                        onClick = {
+                            viewModel.stopMonitoring()
+                            onRequestSignIn()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("session_sign_in_button")
+                    ) {
+                        Text(stringResource(R.string.auth_sign_in_google))
+                    }
                 }
-                OutlinedButton(
-                    onClick = {
-                        viewModel.stopMonitoring()
-                        signOutUser(credentialManager, scope)
-                    },
-                    modifier = Modifier.testTag("sign_out_button")
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.session_sign_out))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = currentUser?.displayName ?: "Signed-in Account",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = currentUser?.email ?: viewModel.currentUserId,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.stopMonitoring()
+                            signOutUser(credentialManager, scope)
+                        },
+                        modifier = Modifier.testTag("sign_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.session_sign_out))
+                    }
                 }
             }
         }

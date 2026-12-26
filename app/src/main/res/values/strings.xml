@@ -45,4 +45,10 @@
     <string name="diagnostics_entry_body">Inspect App Check debug token, Auth SHA-1, Firestore ping, camera detection, and run a sample Gemini test without a PC.</string>
     <string name="diagnostics_open">Open Diagnostics</string>
     <string name="diagnostics_security_note">No API keys, OAuth secrets, or signed App Check JWTs are displayed or logged on this screen.</string>
+
+    <string name="auth_continue_local">Continue without Google Sign-In</string>
+    <string name="local_mode_banner">Local Mode • Cloud sync requires Google Sign-In</string>
+    <string name="local_mode_sign_in">Sign in</string>
+    <string name="local_mode_account_title">Local Mode (No Google Account)</string>
+    <string name="local_mode_account_body">Camera, Photo Picker, and Gemini AI work locally. Sign in with Google to enable Firestore cloud sync.</string>
 </resources>

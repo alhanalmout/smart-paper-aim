@@ -2,6 +2,9 @@ package com.example.viewmodel
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -95,6 +98,7 @@ class SmartPaperViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val captureTimeoutMs: Long = DEFAULT_CAPTURE_TIMEOUT_MS,
+    val isLocalMode: Boolean = false,
 ) : ViewModel() {
 
     constructor(
@@ -159,6 +163,23 @@ class SmartPaperViewModel(
 
     private val _localSolvedFallbacks = MutableStateFlow<Map<String, PaperCapture>>(emptyMap())
     val localSolvedFallbacks: StateFlow<Map<String, PaperCapture>> = _localSolvedFallbacks.asStateFlow()
+
+    val pendingCloudUploadCount: StateFlow<Int> = _localSolvedFallbacks
+        .map { it.size }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = 0,
+        )
+
+    private val _isAutoSyncingCloud = MutableStateFlow(false)
+    val isAutoSyncingCloud: StateFlow<Boolean> = _isAutoSyncingCloud.asStateFlow()
+
+    private val _isOnline = MutableStateFlow(true)
+    val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
+
+    private val autoSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val captureStateLock = Any()
     private val captureGeneration = AtomicLong(0L)
@@ -280,7 +301,7 @@ class SmartPaperViewModel(
         viewModelScope.launch {
             preferences.preferencesFlow.collect { prefs ->
                 latestLocalPreferences = prefs
-                if (_activeSessionId.value.isBlank() && prefs.activeSessionId.isNotBlank()) {
+                if (!isLocalMode && _activeSessionId.value.isBlank() && prefs.activeSessionId.isNotBlank()) {
                     _activeSessionId.value = prefs.activeSessionId
                 }
             }
@@ -304,7 +325,9 @@ class SmartPaperViewModel(
                         }
                         if (validTarget != current) {
                             _activeSessionId.value = validTarget
-                            preferences.setActiveSessionId(validTarget)
+                            if (!isLocalMode) {
+                                preferences.setActiveSessionId(validTarget)
+                            }
                         }
                     }
                 }
@@ -322,8 +345,100 @@ class SmartPaperViewModel(
                     .forEach { paper ->
                         repository.syncPaperMembers(session.id, session.memberUids, paper.id)
                     }
+                if (_localSolvedFallbacks.value.isNotEmpty() && _isOnline.value) {
+                    syncPendingLocalUploads()
+                }
             }
         }
+
+        registerAutoUploadNetworkObserver()
+    }
+
+    private fun registerAutoUploadNetworkObserver() {
+        runCatching {
+            val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+            val initialOnline = cm.activeNetwork?.let { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            } ?: false
+            _isOnline.value = initialOnline
+
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    _isOnline.value = true
+                    if (_localSolvedFallbacks.value.isNotEmpty()) {
+                        syncPendingLocalUploads()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    val stillOnline = cm.activeNetwork?.let { net ->
+                        cm.getNetworkCapabilities(net)
+                            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    } ?: false
+                    _isOnline.value = stillOnline
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure { err ->
+            Log.w(TAG, "Network observer unavailable for auto cloud upload", err)
+        }
+    }
+
+    /**
+     * Automatically retries uploading any locally queued solved papers to Firestore.
+     * Safe to invoke repeatedly; guarded against overlapping duplicate runs.
+     */
+    fun syncPendingLocalUploads(): Job {
+        val pendingSnapshot = _localSolvedFallbacks.value
+        if (pendingSnapshot.isEmpty()) return Job().apply { complete() }
+        if (!autoSyncInFlight.compareAndSet(false, true)) return Job().apply { complete() }
+
+        return viewModelScope.launch {
+            _isAutoSyncingCloud.value = true
+            var uploadedCount = 0
+            try {
+                pendingSnapshot.forEach { (paperId, paper) ->
+                    val lang = PreferredLanguage.entries.firstOrNull { it.name == paper.language }
+                        ?: PreferredLanguage.AUTO
+                    val res = repository.updatePaperSolved(
+                        sessionId = paper.sessionId,
+                        paperId = paperId,
+                        title = paper.title,
+                        subject = paper.subject,
+                        language = lang,
+                        questions = paper.questions,
+                        pipelineTraceSummary = paper.pipelineTraceSummary,
+                    )
+                    if (res.isSuccess) {
+                        _localSolvedFallbacks.value = _localSolvedFallbacks.value - paperId
+                        uploadedCount++
+                    }
+                }
+                if (uploadedCount > 0) {
+                    emitMessage("Auto-uploaded $uploadedCount solved paper(s) to cloud.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Auto cloud upload retry failed", e)
+            } finally {
+                _isAutoSyncingCloud.value = false
+                autoSyncInFlight.set(false)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        networkCallback?.let { cb ->
+            runCatching {
+                appContext.getSystemService(ConnectivityManager::class.java)
+                    ?.unregisterNetworkCallback(cb)
+            }
+            networkCallback = null
+        }
+        super.onCleared()
     }
 
     private suspend fun createDefaultPersonalSession() {

@@ -197,9 +197,16 @@ object SolutionTargetExtractor {
         claims.addAll(solution.explicitClaims)
         var eqCounter = 1
 
+        val isBinaryContext = isBinaryOrRadixContext(
+            questionText = solution.questionText,
+            finalAnswer = solution.finalAnswer,
+            steps = solution.steps,
+        )
+
         // Extract calculable equality claims from every step (handles chained a = b = c cleanly)
         stepTargets.forEach { step ->
             val cleaned = step.rawText
+            val stepIsBinaryContext = isBinaryContext || isBinaryOrRadixContext(step.rawText, "", emptyList())
             ARITH_EQ_REGEX.findAll(cleaned).forEach { m ->
                 val lhsRaw = m.groupValues[1].trim()
                     .replace(",", "")
@@ -213,6 +220,10 @@ object SolutionTargetExtractor {
                     // Strip trailing label digits separated by colon/space before expression
                     val expr = sanitizeCandidateExpression(lhsRaw)
                     if (expr.isNotBlank() && MULTI_NUM_EXPR_REGEX.containsMatchIn(expr)) {
+                        // Never send binary / base-2 equations (e.g. 001100 + 000100 = 010000) to the base-10 evaluator.
+                        if (shouldSkipDecimalEvaluationForBinary(expr, rhsRaw, stepIsBinaryContext)) {
+                            return@forEach
+                        }
                         claims.add(
                             SolutionClaim(
                                 claimId = "claim_step_${step.stepIndex}_eq_${eqCounter++}",
@@ -245,6 +256,9 @@ object SolutionTargetExtractor {
                     .orEmpty()
                 val expr = sanitizeCandidateExpression(lhsRaw)
                 if (expr.isNotBlank() && MULTI_NUM_EXPR_REGEX.containsMatchIn(expr)) {
+                    if (shouldSkipDecimalEvaluationForBinary(expr, rhsRaw, isBinaryContext)) {
+                        return@forEach
+                    }
                     foundEqInFinal = true
                     claims.add(
                         SolutionClaim(
@@ -301,6 +315,40 @@ object SolutionTargetExtractor {
             .replace('−', '-')
             .replace(Regex("^[^0-9(+-]+"), "")
             .trim()
+    }
+
+    private val BINARY_CONTEXT_REGEX = Regex(
+        """\b(?:binary|2'?s\s+complement|two'?s\s+complement|1'?s\s+complement|one'?s\s+complement|base[\s-]*2|radix|octal|hexadecimal)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BINARY_OPERAND_REGEX = Regex("""\b[01]{4,}\b|\b0[01]+\b""")
+    private val BINARY_INVALID_RESULT_REGEX = Regex("""^[0-2]+$""")
+
+    internal fun isBinaryOrRadixContext(
+        questionText: String,
+        finalAnswer: String,
+        steps: List<String>,
+    ): Boolean {
+        val combined = buildString {
+            append(questionText).append(' ')
+            append(finalAnswer).append(' ')
+            steps.forEach { append(it).append(' ') }
+        }
+        return BINARY_CONTEXT_REGEX.containsMatchIn(combined)
+    }
+
+    internal fun shouldSkipDecimalEvaluationForBinary(
+        expr: String,
+        rhsRaw: String,
+        isBinaryContext: Boolean,
+    ): Boolean {
+        val operandsLookBinary = BINARY_OPERAND_REGEX.containsMatchIn(expr) ||
+            (rhsRaw.length >= 4 && rhsRaw.startsWith("0") && rhsRaw.all { it == '0' || it == '1' })
+        if (!operandsLookBinary) return false
+        if (isBinaryContext) return true
+        // Even without explicit keywords, leading-zero multi-bit binary operands (e.g. "001100 + 000100")
+        // should never be evaluated as decimal 1100 + 100.
+        return Regex("""\b0[01]{3,}\b""").containsMatchIn(expr) && BINARY_INVALID_RESULT_REGEX.matches(rhsRaw)
     }
 
     private val RESERVED_NON_VARS = setOf("step", "part", "row", "col", "case", "line", "eq", "q", "no", "id")

@@ -60,6 +60,7 @@ fun AuthScreen(
     onAuthSuccess: () -> Unit,
     configurationWarning: String? = null,
     onOpenOfflineMonitor: (() -> Unit)? = null,
+    onContinueLocalMode: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -258,7 +259,29 @@ fun AuthScreen(
                 }
             }
 
-            if (effectiveWarning != null && onOpenOfflineMonitor != null) {
+            if (onContinueLocalMode != null) {
+                OutlinedButton(
+                    onClick = onContinueLocalMode,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("continue_local_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = ScannerTealBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.auth_continue_local),
+                        color = ScannerTealBright,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            } else if (effectiveWarning != null && onOpenOfflineMonitor != null) {
                 OutlinedButton(
                     onClick = onOpenOfflineMonitor,
                     shape = RoundedCornerShape(16.dp),

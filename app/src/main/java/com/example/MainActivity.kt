@@ -17,6 +17,7 @@ import com.example.auth.MISSING_FIREBASE_CONFIG_MESSAGE
 import com.example.auth.MISSING_WEB_CLIENT_ID_MESSAGE
 import com.example.auth.authStateFlow
 import com.example.auth.getFirebaseAuthOrNull
+import com.example.data.LOCAL_STUDIO_USER_ID
 import com.example.ui.SmartPaperApp
 import com.example.ui.screens.OfflineMonitorScreen
 import com.example.ui.theme.SmartPaperTheme
@@ -42,6 +43,7 @@ private fun AppContent() {
     val context = LocalContext.current
     val auth = remember(context) { getFirebaseAuthOrNull(context) }
     var showOfflineMonitor by remember { mutableStateOf(false) }
+    var showAuthScreen by remember { mutableStateOf(false) }
 
     if (showOfflineMonitor) {
         OfflineMonitorScreen(
@@ -55,26 +57,35 @@ private fun AppContent() {
         return
     }
 
-    if (auth == null) {
-        AuthScreen(
-            onAuthSuccess = {},
-            configurationWarning = MISSING_FIREBASE_CONFIG_MESSAGE,
-            onOpenOfflineMonitor = { showOfflineMonitor = true }
-        )
-        return
+    val currentUser = if (auth != null) {
+        val state by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+        state
+    } else {
+        null
     }
 
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-    val user = currentUser
-
-    if (user == null) {
+    if (currentUser != null) {
+        key(currentUser.uid) {
+            SmartPaperApp(
+                currentUserId = currentUser.uid,
+                isLocalMode = false,
+            )
+        }
+    } else if (showAuthScreen) {
+        androidx.activity.compose.BackHandler { showAuthScreen = false }
         AuthScreen(
-            onAuthSuccess = {},
-            onOpenOfflineMonitor = { showOfflineMonitor = true }
+            onAuthSuccess = { showAuthScreen = false },
+            configurationWarning = if (auth == null) MISSING_FIREBASE_CONFIG_MESSAGE else null,
+            onOpenOfflineMonitor = { showOfflineMonitor = true },
+            onContinueLocalMode = { showAuthScreen = false },
         )
     } else {
-        key(user.uid) {
-            SmartPaperApp(currentUserId = user.uid)
+        key(LOCAL_STUDIO_USER_ID) {
+            SmartPaperApp(
+                currentUserId = LOCAL_STUDIO_USER_ID,
+                isLocalMode = true,
+                onRequestSignIn = { showAuthScreen = true },
+            )
         }
     }
 }

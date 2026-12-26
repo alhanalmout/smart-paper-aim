@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.camera.CameraController
 import com.example.camera.CameraPreviewSurface
+import com.example.camera.CaptureHaptics
 import com.example.camera.OfflineCaptureCoordinator
 import com.example.camera.PaperAnalyzer
 import com.example.data.DetectionPhase
@@ -161,6 +162,7 @@ fun OfflineMonitorScreen(
                 } else {
                     controller.capturePhoto(
                         onCaptured = { bitmap ->
+                            CaptureHaptics.vibrateOnCapture(context)
                             captureCoordinator.completeWithBitmap(
                                 token = offlineToken,
                                 bitmap = bitmap,

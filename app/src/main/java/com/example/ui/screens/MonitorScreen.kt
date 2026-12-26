@@ -78,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.camera.CameraController
 import com.example.camera.CameraPreviewSurface
+import com.example.camera.CaptureHaptics
 import com.example.camera.PaperAnalyzer
 import com.example.data.CaptureSource
 import com.example.data.DetectionPhase
@@ -178,6 +179,7 @@ fun MonitorScreen(
                 } else {
                     controller.capturePhoto(
                         onCaptured = { bitmap ->
+                            CaptureHaptics.vibrateOnCapture(context)
                             viewModel.processCapturedBitmap(
                                 bitmap = bitmap,
                                 source = CaptureSource.CAMERA_AUTO,
@@ -226,6 +228,7 @@ fun MonitorScreen(
                 } else {
                     controller.capturePhoto(
                         onCaptured = { bitmap ->
+                            CaptureHaptics.vibrateOnCapture(context)
                             viewModel.processCapturedBitmap(
                                 bitmap = bitmap,
                                 source = CaptureSource.CAMERA_MANUAL,

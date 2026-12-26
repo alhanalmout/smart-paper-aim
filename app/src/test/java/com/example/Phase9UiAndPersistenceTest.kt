@@ -338,4 +338,50 @@ class Phase9UiAndPersistenceTest {
         assertEquals(2, solver.callCount.get())
         assertEquals(1, repo.updateSolvedCount.get())
     }
+
+    @Test
+    fun autoCloudUpload_syncsPendingLocalFallbacksAndResetsPendingCount() = runTest {
+        val repo = FakeSmartPaperRepository()
+        val solver = FakePaperSolverGateway { _, _, _ ->
+            Result.success(
+                Phase9Fixtures.paperOf(
+                    subject = "Mathematics",
+                    questionType = "mathematics",
+                    questionText = "Evaluate 11 + 4.",
+                    finalAnswer = "15",
+                    steps = listOf("11 + 4 = 15"),
+                )
+            )
+        }
+        val vm = createVm(repo, solver)
+        val paperId = repo.createPaperCapture(
+            sessionId = "TEST-AUTO-SYNC",
+            memberUids = listOf("test_uid_1"),
+            deviceLabel = "Pixel Test",
+            imageHashHex = "AABB001122334455",
+            source = CaptureSource.CAMERA_MANUAL,
+            language = PreferredLanguage.ENGLISH,
+            title = "Pending Auto Upload",
+            sharpnessScore = 100.0,
+            localImagePath = null,
+        ).getOrThrow()
+
+        // First persistence attempt fails -> queued in localSolvedFallbacks
+        repo.failNextUpdateSolved = IOException("Temporary offline failure")
+        vm.solveAndPersistPaper("TEST-AUTO-SYNC", paperId, Phase9Fixtures.tinyBitmap(), "AABB001122334455", PreferredLanguage.ENGLISH)
+        assertEquals(1, vm.pendingCloudUploadCount.value)
+        assertEquals(0, repo.updateSolvedCount.get())
+
+        // Network returns -> automatic sync uploads queued paper without re-calling Gemini
+        val syncJob = vm.syncPendingLocalUploads()
+        syncJob.join()
+
+        assertEquals(0, vm.pendingCloudUploadCount.value)
+        assertFalse(vm.localSolvedFallbacks.value.containsKey(paperId))
+        assertEquals(1, repo.updateSolvedCount.get())
+        assertEquals(1, solver.callCount.get())
+        val saved = repo.papersFlow.value.single { it.id == paperId }
+        assertEquals(PaperStatus.SOLVED.name, saved.status)
+    }
 }
+

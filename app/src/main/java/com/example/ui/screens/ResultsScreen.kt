@@ -82,6 +82,7 @@ import com.example.pipeline.PipelineMetadataSerializer
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.BlockDirection
 import com.example.ui.solution.ParsedSolution
+import com.example.ui.solution.SolutionBlock
 import com.example.ui.solution.SolutionBlockRegistry
 import com.example.ui.solution.renderers.SafeMathText
 import com.example.ui.solution.renderers.rememberDefaultSolutionBlockRegistry
@@ -114,6 +115,8 @@ fun ResultsScreen(
     val papersState by viewModel.papersState.collectAsStateWithLifecycle()
     val selectedPaperId by viewModel.selectedPaperId.collectAsStateWithLifecycle()
     val localFallbacks by viewModel.localSolvedFallbacks.collectAsStateWithLifecycle()
+    val pendingCloudCount by viewModel.pendingCloudUploadCount.collectAsStateWithLifecycle()
+    val isAutoSyncing by viewModel.isAutoSyncingCloud.collectAsStateWithLifecycle()
 
     val papers = (papersState as? UiState.Success)?.data.orEmpty()
     val remoteSelected = papers.firstOrNull { it.id == selectedPaperId } ?: papers.firstOrNull()
@@ -132,6 +135,39 @@ fun ResultsScreen(
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onBackground
         )
+
+        if (isAutoSyncing || pendingCloudCount > 0) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_cloud_sync_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isAutoSyncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                    Text(
+                        text = if (isAutoSyncing) {
+                            "Auto-uploading $pendingCloudCount solved paper(s) to cloud…"
+                        } else {
+                            "$pendingCloudCount solved paper(s) queued — will auto-upload when online."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                }
+            }
+        }
 
         when (papersState) {
             is UiState.Loading -> {
@@ -529,6 +565,7 @@ fun PaperSolutionDetailContent(
             key = { idx, q -> "${paper.id}_q_${idx}_${q.number}" }
         ) { index, question ->
             val parsedSolution = parsedSolutions[index]
+            val defaultExpanded = QuestionPresentationRules.defaultExpanded(index, question, parsedSolution)
             if (useIntelligentUi) {
                 IntelligentQuestionSolutionCard(
                     index = index,
@@ -536,7 +573,7 @@ fun PaperSolutionDetailContent(
                     parsedSolution = parsedSolution,
                     presentationPlan = presentationPlans[index],
                     registry = blockRegistry,
-                    initiallyExpanded = index == 0,
+                    initiallyExpanded = defaultExpanded,
                     onCopyAnswer = { answerText ->
                         clipboardManager.setText(AnnotatedString(answerText))
                         onCopied()
@@ -548,7 +585,8 @@ fun PaperSolutionDetailContent(
                     question = question,
                     parsedSolution = parsedSolution,
                     presentationPlan = presentationPlans[index],
-                    initiallyExpanded = index == 0,
+                    registry = blockRegistry,
+                    initiallyExpanded = defaultExpanded,
                 )
             }
         }
@@ -644,12 +682,27 @@ private fun QuestionSolutionCard(
     question: SolvedQuestion,
     parsedSolution: ParsedSolution?,
     presentationPlan: PresentationPlan? = null,
+    registry: SolutionBlockRegistry = rememberDefaultSolutionBlockRegistry(),
     initiallyExpanded: Boolean,
 ) {
     val verificationSummary = rememberVerificationSummary(question, presentationPlan)
-    var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
-    val isRtl = remember(question.questionText, question.finalAnswer) {
-        containsArabic(question.questionText) || containsArabic(question.finalAnswer)
+    val category = remember(question, parsedSolution) {
+        QuestionPresentationRules.classify(question, parsedSolution)
+    }
+    var expanded by remember(question.number, category) { mutableStateOf(initiallyExpanded) }
+    val displayFinalAnswer = remember(question, parsedSolution) {
+        QuestionPresentationRules.formatFinalAnswer(question, parsedSolution)
+    }
+    val visualBlocks = remember(parsedSolution) {
+        parsedSolution?.blocks?.filter {
+            it is SolutionBlock.Table ||
+                it is SolutionBlock.Gantt ||
+                it is SolutionBlock.Chart ||
+                it is SolutionBlock.Mcq
+        }.orEmpty()
+    }
+    val isRtl = remember(question.questionText, displayFinalAnswer) {
+        containsArabic(question.questionText) || containsArabic(displayFinalAnswer)
     }
     val textFamily = if (isRtl) ArabicFontFamily else BodyFontFamily
     val displaySteps = remember(question.steps, parsedSolution) {
@@ -704,7 +757,12 @@ private fun QuestionSolutionCard(
                             .testTag("classic_expand_toggle_$index")
                     ) {
                         Text(
-                            text = if (expanded) "Hide steps" else "Show ${displaySteps.size} steps",
+                            text = QuestionPresentationRules.toggleLabel(
+                                expanded = expanded,
+                                category = category,
+                                stepCount = displaySteps.size,
+                                isRtl = isRtl,
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -751,10 +809,10 @@ private fun QuestionSolutionCard(
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                         )
                         SafeMathText(
-                            text = question.finalAnswer,
+                            text = displayFinalAnswer,
                             style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            direction = if (containsArabic(question.finalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
+                            direction = if (containsArabic(displayFinalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
                             codeColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                     }
@@ -767,43 +825,50 @@ private fun QuestionSolutionCard(
                     )
                 }
 
-                AnimatedVisibility(visible = expanded && displaySteps.isNotEmpty()) {
+                AnimatedVisibility(visible = expanded && (displaySteps.isNotEmpty() || visualBlocks.isNotEmpty())) {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(top = 4.dp)
                     ) {
-                        Text(
-                            text = if (isRtl) "الخطوات" else "STEP-BY-STEP DERIVATION",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        displaySteps.forEachIndexed { idx, step ->
-                            val stepIsRtl = containsArabic(step)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(6.dp)
+                        if (displaySteps.isNotEmpty()) {
+                            Text(
+                                text = if (isRtl) "الخطوات" else "STEP-BY-STEP DERIVATION",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            displaySteps.forEachIndexed { idx, step ->
+                                val stepIsRtl = containsArabic(step)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.Top
                                 ) {
-                                    Text(
-                                        text = "${idx + 1}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    SafeMathText(
+                                        text = step,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = if (stepIsRtl) ArabicFontFamily else BodyFontFamily
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        direction = if (stepIsRtl) BlockDirection.RTL else BlockDirection.LTR,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
-                                SafeMathText(
-                                    text = step,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontFamily = if (stepIsRtl) ArabicFontFamily else BodyFontFamily
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    direction = if (stepIsRtl) BlockDirection.RTL else BlockDirection.LTR,
-                                    modifier = Modifier.weight(1f),
-                                )
+                            }
+                        }
+                        if (visualBlocks.isNotEmpty()) {
+                            visualBlocks.forEach { block ->
+                                registry.RenderBlock(block)
                             }
                         }
                     }
@@ -832,10 +897,16 @@ private fun IntelligentQuestionSolutionCard(
     initiallyExpanded: Boolean,
     onCopyAnswer: (String) -> Unit,
 ) {
-    var expanded by remember(question.number) { mutableStateOf(initiallyExpanded) }
+    val category = remember(question, parsedSolution) {
+        QuestionPresentationRules.classify(question, parsedSolution)
+    }
+    var expanded by remember(question.number, category) { mutableStateOf(initiallyExpanded) }
+    val displayFinalAnswer = remember(question, parsedSolution) {
+        QuestionPresentationRules.formatFinalAnswer(question, parsedSolution)
+    }
     val verificationSummary = rememberVerificationSummary(question, presentationPlan)
-    val isRtl = remember(question.questionText, question.finalAnswer) {
-        containsArabic(question.questionText) || containsArabic(question.finalAnswer)
+    val isRtl = remember(question.questionText, displayFinalAnswer) {
+        containsArabic(question.questionText) || containsArabic(displayFinalAnswer)
     }
     val textFamily = if (isRtl) ArabicFontFamily else BodyFontFamily
 
@@ -904,7 +975,12 @@ private fun IntelligentQuestionSolutionCard(
                             .testTag("intelligent_expand_toggle_$index")
                     ) {
                         Text(
-                            text = if (expanded) "Hide solution" else "Show solution",
+                            text = QuestionPresentationRules.toggleLabel(
+                                expanded = expanded,
+                                category = category,
+                                stepCount = question.steps.size,
+                                isRtl = isRtl,
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -928,7 +1004,7 @@ private fun IntelligentQuestionSolutionCard(
                     selectable = true,
                 )
 
-                if (question.finalAnswer.isNotBlank()) {
+                if (displayFinalAnswer.isNotBlank()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -955,16 +1031,16 @@ private fun IntelligentQuestionSolutionCard(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                             )
                             SafeMathText(
-                                text = question.finalAnswer,
+                                text = displayFinalAnswer,
                                 style = MaterialTheme.typography.titleMedium.copy(fontFamily = textFamily),
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                direction = if (containsArabic(question.finalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
+                                direction = if (containsArabic(displayFinalAnswer)) BlockDirection.RTL else BlockDirection.LTR,
                                 codeColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 selectable = true,
                             )
                         }
                         IconButton(
-                            onClick = { onCopyAnswer(question.finalAnswer) },
+                            onClick = { onCopyAnswer(displayFinalAnswer) },
                             modifier = Modifier.testTag("intelligent_copy_answer_$index")
                         ) {
                             Icon(

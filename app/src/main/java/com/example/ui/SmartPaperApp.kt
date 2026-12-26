@@ -54,6 +54,14 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
 import com.example.ai.GeminiPaperSolver
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import com.example.data.LocalSmartPaperRepository
 import com.example.data.PaperSessionRepository
 import com.example.data.PreferencesRepository
 import com.example.ui.screens.DiagnosticsScreen
@@ -105,22 +113,33 @@ private val Destinations = listOf(
 )
 
 @Composable
-fun SmartPaperApp(currentUserId: String) {
+fun SmartPaperApp(
+    currentUserId: String,
+    isLocalMode: Boolean = false,
+    onRequestSignIn: () -> Unit = {},
+) {
+    val vmKey = if (isLocalMode) "local_$currentUserId" else "cloud_$currentUserId"
     val viewModel: SmartPaperViewModel = viewModel(
-        key = currentUserId,
+        key = vmKey,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val repository = if (isLocalMode) {
+                    LocalSmartPaperRepository(localUserId = currentUserId)
+                } else {
+                    val databaseId = app.getString(R.string.firestore_database_id)
+                    val db = FirebaseFirestore.getInstance(databaseId)
+                    PaperSessionRepository(db)
+                }
                 SmartPaperViewModel(
-                    repository = PaperSessionRepository(db),
+                    repository = repository,
                     preferences = PreferencesRepository(app),
                     solver = GeminiPaperSolver(),
                     appContext = app.applicationContext,
-                    currentUserId = currentUserId
+                    currentUserId = currentUserId,
+                    isLocalMode = isLocalMode,
                 )
             }
         }
@@ -227,12 +246,20 @@ fun SmartPaperApp(currentUserId: String) {
                             .fillMaxHeight(),
                         contentAlignment = Alignment.TopCenter
                     ) {
-                        TabContent(
-                            selectedTab = selectedTab,
-                            viewModel = viewModel,
-                            onOpenDiagnostics = { showDiagnostics = true },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (isLocalMode) {
+                                LocalModeStatusStrip(onRequestSignIn = onRequestSignIn)
+                            }
+                            TabContent(
+                                selectedTab = selectedTab,
+                                viewModel = viewModel,
+                                onOpenDiagnostics = { showDiagnostics = true },
+                                onRequestSignIn = onRequestSignIn,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                        }
                     }
                 }
             } else {
@@ -242,15 +269,69 @@ fun SmartPaperApp(currentUserId: String) {
                         .padding(innerPadding),
                     contentAlignment = Alignment.TopCenter
                 ) {
-                    TabContent(
-                        selectedTab = selectedTab,
-                        viewModel = viewModel,
-                        onOpenDiagnostics = { showDiagnostics = true },
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .widthIn(max = 600.dp)
-                    )
+                    ) {
+                        if (isLocalMode) {
+                            LocalModeStatusStrip(onRequestSignIn = onRequestSignIn)
+                        }
+                        TabContent(
+                            selectedTab = selectedTab,
+                            viewModel = viewModel,
+                            onOpenDiagnostics = { showDiagnostics = true },
+                            onRequestSignIn = onRequestSignIn,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalModeStatusStrip(
+    onRequestSignIn: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("local_mode_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudOff,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = stringResource(R.string.local_mode_banner),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+            TextButton(
+                onClick = onRequestSignIn,
+                modifier = Modifier.testTag("local_mode_sign_in_button")
+            ) {
+                Text(stringResource(R.string.local_mode_sign_in))
             }
         }
     }
@@ -281,6 +362,7 @@ private fun TabContent(
     selectedTab: AppTab,
     viewModel: SmartPaperViewModel,
     onOpenDiagnostics: () -> Unit,
+    onRequestSignIn: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Crossfade(
@@ -298,7 +380,8 @@ private fun TabContent(
             AppTab.HISTORY -> HistoryScreen(viewModel = viewModel)
             AppTab.SESSION -> SessionSettingsScreen(
                 viewModel = viewModel,
-                onOpenDiagnostics = onOpenDiagnostics
+                onOpenDiagnostics = onOpenDiagnostics,
+                onRequestSignIn = onRequestSignIn,
             )
         }
     }

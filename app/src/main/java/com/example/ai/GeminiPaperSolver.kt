@@ -677,7 +677,15 @@ class GeminiPaperSolver internal constructor(
                - Programming: distinguish `code_implementation`, `debug_fix`, `output_trace`, `theory_explanation`,
                  and populate `programmingVerification`. Generate complete compilable code in requested language
                  with all requested classes, constructors, getters/setters, methods, `main`, and bound table rows.
-               - Multiple Choice: `mcq` (`options` with `isCorrect: true`) and `explanation`.
+                - Multiple Choice & True/False: for `mcq` include `mcq` (`options` with `isCorrect: true`) and `explanation`.
+                  For BOTH `mcq` and `true_false`, set `finalAnswer` to `<questionNumber>: <concise answer>`
+                  (e.g. `Q1: True` or `Q2: B) 42`) and put the full detailed explanation in `steps`.
+                - Essay / Theory / Truth-Table / Descriptive questions: put COMPLETE step-by-step explanations
+                  in `steps` (and structured `table` blocks when requested) and provide a concise real answer or
+                  key summary in `finalAnswer` (NEVER write meta placeholders like `provided in the steps/blocks`).
+                - Binary / Radix / Two's Complement Arithmetic: perform ALL binary additions/subtractions strictly
+                  in BASE 2 with proper binary carries (1 + 1 = 10 in binary, NEVER decimal digits like `12111` or
+                  `2201122`). Double-check every bit position by converting back to decimal.
             - MATH FORMATTING: In prose fields (`steps`, `finalAnswer`, `paragraph`, `list`, `callout`, `mcq`,
               and `substitution` `law`/`substitution`), wrap mathematical expressions, fractions, summations,
               subscripts, superscripts, roots, and scientific notation in `${'$'}...${'$'}` using clean KaTeX-compatible
