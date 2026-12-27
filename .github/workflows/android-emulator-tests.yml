@@ -34,7 +34,11 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
-          packages: 'platform-tools,emulator,build-tools;36.0.0,platforms;android-37.0'
+          packages: |
+            platform-tools
+            emulator
+            build-tools;36.0.0
+            platforms;android-37.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
