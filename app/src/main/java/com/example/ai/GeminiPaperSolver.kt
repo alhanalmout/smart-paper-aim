@@ -2103,10 +2103,9 @@ class GeminiPaperSolver internal constructor(
             val correctedNumberCounts = correctedQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
             val missingEntries = initialQuestions.mapIndexedNotNull { index, original ->
                 val number = key(original)
-                val numberIsUniqueOnBothSides = number.isNotBlank() &&
-                    initialNumberCounts[number] == 1 && correctedNumberCounts[number] == 1
-                val matchedByNumber = numberIsUniqueOnBothSides && correctedByNumber[number] != null
-                if (!matchedByNumber) index to original else null
+                val definitelyOmitted = number.isNotBlank() &&
+                    initialNumberCounts[number] == 1 && correctedNumberCounts[number] == 0
+                if (definitelyOmitted) index to original else null
             }
             val missingQuestions = missingEntries.map { it.second }
             val initialAuditByNumber = initialQuestions
