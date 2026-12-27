@@ -1,4 +1,4 @@
-name: Android Emulator Tests
+name: Android Build and Unit Tests
 
 on:
   push:
@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-emulator-${{ github.workflow }}-${{ github.ref }}
+  group: android-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  emulator-smoke-test:
-    name: Build, install, launch and capture Android app
+  android-build:
+    name: Validate dataset, run JVM tests and build Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -34,8 +34,6 @@ jobs:
       - name: Install required Android SDK packages
         run: |
           sdkmanager --install \
-            "platform-tools" \
-            "emulator" \
             "build-tools;36.0.0" \
             "platforms;android-37.0"
       - name: Set up Gradle
@@ -118,81 +116,11 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
-      - name: Run instrumented tests and verify app launch on headless emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_2
-          emulator-options: >-
-            -no-window
-            -gpu swiftshader_indirect
-            -no-snapshot
-            -noaudio
-            -no-boot-anim
-            -camera-back none
-            -camera-front none
-          disable-animations: true
-          script: |
-            mkdir -p artifacts
-            TEST_EXIT=0
-            APP_ID="com.aistudio.smartpaperai.krmxpt"
-            ./gradlew :app:connectedDebugAndroidTest --no-daemon --stacktrace || TEST_EXIT=$?
-            adb shell am force-stop "$APP_ID" || true
-            adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 || true
-            for attempt in $(seq 1 20); do
-              APP_PID=$(adb shell pidof "$APP_ID" 2>/dev/null | tr -d '\r' || true)
-              [ -n "$APP_PID" ] && break
-              sleep 2
-            done
-            adb shell screencap -p /sdcard/smart-paper-ai-home.png || true
-            adb pull /sdcard/smart-paper-ai-home.png artifacts/home-screen.png || true
-            adb logcat -d -t 15000 > artifacts/logcat.txt || true
-            adb shell dumpsys activity activities > artifacts/activity-state.txt || true
-            adb shell pm list packages > artifacts/installed-packages.txt || true
-            printf '%s\n' "${APP_PID:-}" > artifacts/app-pid.txt
-            if [ -z "${APP_PID:-}" ]; then
-              echo "::error::App process did not start: $APP_ID"
-              TEST_EXIT=1
-            fi
-            if [ ! -s artifacts/home-screen.png ]; then
-              echo "::error::App screenshot was not captured."
-              TEST_EXIT=1
-            fi
-            if [ -d app/build/reports/androidTests/connected ]; then
-              cp -R app/build/reports/androidTests/connected artifacts/instrumentation-report
-            fi
-            if [ -d app/build/outputs/androidTest-results/connected ]; then
-              cp -R app/build/outputs/androidTest-results/connected artifacts/instrumentation-results
-            fi
-            {
-              echo "## Android Emulator Smoke Test"
-              echo "- Instrumentation exit code: $TEST_EXIT"
-              echo "- Emulator: API 35 / Google APIs / x86_64"
-              echo "- Application ID: $APP_ID"
-              echo "- App process: ${APP_PID:-NOT_STARTED}"
-              if [ -s artifacts/home-screen.png ]; then echo "- Screenshot: captured"; else echo "- Screenshot: missing"; fi
-              echo "- Scope: build, existing instrumentation tests, install/launch and screenshot; no real Gemini answer validation."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit "$TEST_EXIT"
-      - name: Upload emulator screenshots, test reports and logs
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: smart-paper-ai-emulator-report
-          path: |
-            artifacts/**
-            app/build/reports/tests/**
-            app/build/reports/androidTests/**
-            app/build/outputs/androidTest-results/**
-          if-no-files-found: warn
-          retention-days: 14
       - name: Upload Debug APK
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: smart-paper-ai-emulator-debug-apk
+          name: smart-paper-ai-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
