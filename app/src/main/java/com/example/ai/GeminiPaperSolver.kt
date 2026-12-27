@@ -151,6 +151,7 @@ internal enum class SolverAttemptMode(val modelName: String) {
     PRIMARY_ADAPTIVE(PRIMARY_MODEL),
     FALLBACK_MODEL_ADAPTIVE(FALLBACK_MODEL),
     PRIMARY_BASIC_SCHEMA(PRIMARY_MODEL),
+    FALLBACK_BASIC_SCHEMA(FALLBACK_MODEL),
     PRIMARY_MATH_CORRECTION(PRIMARY_MODEL),
     PRIMARY_PROGRAMMING_CORRECTION(PRIMARY_MODEL),
     PRIMARY_VISUAL_CORRECTION(PRIMARY_MODEL),
@@ -171,6 +172,7 @@ internal data class QuestionIntegrityAudit(
     val mcqExpected: Boolean = false,
     val trueFalseAudit: AnswerIntegrityValidator.TrueFalseAudit? = null,
     val mcqAudit: AnswerIntegrityValidator.McqAudit? = null,
+    val correctionOmitted: Boolean = false,
 ) {
     val isTrueFalseInconsistent: Boolean
         get() = trueFalseAudit?.status == AnswerIntegrityValidator.Status.INCONSISTENT
@@ -186,9 +188,10 @@ internal data class QuestionIntegrityAudit(
             (mcqExpected && mcqAudit == null)
 
     val requiresReview: Boolean
-        get() = isTrueFalseInconsistent || isTrueFalseInsufficient || isMcqInconsistent || isMcqInsufficient
+        get() = correctionOmitted || isTrueFalseInconsistent || isTrueFalseInsufficient || isMcqInconsistent || isMcqInsufficient
 
     fun summaryIssues(): List<String> = buildList {
+        if (correctionOmitted) add("This question was omitted from the correction response; the original question is retained and the corrected result is not accepted.")
         if (isTrueFalseInconsistent || isTrueFalseInsufficient) {
             trueFalseAudit?.issues?.let(::addAll)
         }
@@ -789,6 +792,14 @@ class GeminiPaperSolver internal constructor(
         )
     }
 
+    private val fallbackBasicModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = buildConfig(ThinkingLevel.MINIMAL, basicSolutionSchema),
+            systemInstruction = systemPrompt
+        )
+    }
+
     private fun modelFor(mode: SolverAttemptMode): GenerativeModel = when (mode) {
         SolverAttemptMode.PRIMARY_ADAPTIVE,
         SolverAttemptMode.PRIMARY_MATH_CORRECTION,
@@ -797,6 +808,7 @@ class GeminiPaperSolver internal constructor(
         SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION -> primaryAdaptiveModel
         SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE -> fallbackAdaptiveModel
         SolverAttemptMode.PRIMARY_BASIC_SCHEMA -> primaryBasicModel
+        SolverAttemptMode.FALLBACK_BASIC_SCHEMA -> fallbackBasicModel
     }
 
     override suspend fun solvePaperImage(
@@ -1118,7 +1130,12 @@ class GeminiPaperSolver internal constructor(
             else -> SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION
         }
 
+        val correctionBaseline = buildCorrectionBaselineJson(initialOutcome)
         val instructionText = buildString {
+            appendLine("COMPLETE ORIGINAL RESULT (preserve every question, its number, and its order):")
+            appendLine(correctionBaseline)
+            appendLine("Return the COMPLETE corrected JSON for the entire page, not only the questions listed below.")
+            appendLine("Do not delete, merge, renumber, reorder, or rewrite unaffected questions. Change only the specific answer/steps/blocks required by the verification findings.")
             if (invalidMathPairs.isNotEmpty()) {
                 val failureDetails = invalidMathPairs.joinToString("\n") { (q, v) ->
                     "- ${q.number}: ${v.summaryMessage}"
@@ -1312,8 +1329,16 @@ class GeminiPaperSolver internal constructor(
     ): Result<PaperSolutionResult> {
         return try {
             onProgress(reasonLabel)
+            // If the primary request already failed and the adaptive fallback was used,
+            // keep the compact retry on that same fast model instead of switching back to
+            // the slower primary model and adding another full round-trip.
+            val retryMode = if (priorFailoverAttempted) {
+                SolverAttemptMode.FALLBACK_BASIC_SCHEMA
+            } else {
+                SolverAttemptMode.PRIMARY_BASIC_SCHEMA
+            }
             val outcome = withTimeout(FALLBACK_TIMEOUT_MS) {
-                runAttempt(SolverAttemptMode.PRIMARY_BASIC_SCHEMA, basicPrompt) { chars ->
+                runAttempt(retryMode, basicPrompt) { chars ->
                     onProgress("Solving compact… ($chars chars)")
                 }
             }
@@ -2038,15 +2063,36 @@ class GeminiPaperSolver internal constructor(
             }
 
             val mcqAudit = when {
-                parsedMcqBlocks.size == 1 -> {
-                    val options = parsedMcqBlocks.single().options.map { opt ->
-                        AnswerIntegrityValidator.McqOption(
-                            label = opt.label,
-                            text = opt.text,
-                            isCorrect = opt.isCorrect,
+                parsedMcqBlocks.isNotEmpty() -> {
+                    val audits = parsedMcqBlocks.mapIndexed { index, block ->
+                        val options = block.options.map { opt ->
+                            AnswerIntegrityValidator.McqOption(label = opt.label, text = opt.text, isCorrect = opt.isCorrect)
+                        }
+                        val answerForBlock = if (parsedMcqBlocks.size == 1) question.finalAnswer
+                        else AnswerIntegrityValidator.extractIndexedMcqAnswer(question.finalAnswer, index)
+                        if (answerForBlock == null) {
+                            AnswerIntegrityValidator.McqAudit(
+                                status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                                expectedLabels = options.filter { it.isCorrect }.map { it.label },
+                                issues = listOf("Could not associate the final answer with MCQ block ${index + 1}; numbered per-block answers are required."),
+                            )
+                        } else CrossStepConsistencyLayer.auditMcqNormalized(answerForBlock, options)
+                    }
+                    when {
+                        audits.any { it.status == AnswerIntegrityValidator.Status.INCONSISTENT } ->
+                            audits.first { it.status == AnswerIntegrityValidator.Status.INCONSISTENT }
+                        audits.any { it.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA } ->
+                            AnswerIntegrityValidator.McqAudit(
+                                status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                                expectedLabels = audits.flatMap { it.expectedLabels },
+                                issues = audits.filter { it.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA }.flatMap { it.issues },
+                            )
+                        else -> AnswerIntegrityValidator.McqAudit(
+                            status = AnswerIntegrityValidator.Status.CONSISTENT,
+                            selectedLabel = audits.mapNotNull { it.selectedLabel }.joinToString(", "),
+                            expectedLabels = audits.flatMap { it.expectedLabels },
                         )
                     }
-                    CrossStepConsistencyLayer.auditMcqNormalized(question.finalAnswer, options)
                 }
                 forceMcqExpected -> AnswerIntegrityValidator.McqAudit(
                     status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
@@ -2057,33 +2103,146 @@ class GeminiPaperSolver internal constructor(
 
             return QuestionIntegrityAudit(
                 trueFalseApplicable = trueFalseApplicable,
-                mcqExpected = forceMcqExpected || parsedMcqBlocks.size == 1,
+                mcqExpected = forceMcqExpected || parsedMcqBlocks.isNotEmpty(),
                 trueFalseAudit = tfAudit,
                 mcqAudit = mcqAudit,
             )
         }
 
+        /**
+         * Re-audits a complete correction response. If any original question is omitted,
+         * reject the entire correction and retain the original ordered result. Mixing corrected
+         * questions with appended originals can silently reorder the paper and present a partial
+         * correction as if it were complete.
+         */
         internal fun reAuditAfterCorrection(
             initialOutcome: ParsedAndValidatedSolution,
             correctedOutcome: ParsedAndValidatedSolution,
         ): ParsedAndValidatedSolution {
-            val initialByNumber = initialOutcome.result.questions
-                .zip(initialOutcome.integrityAudits)
-                .associate { (q, audit) -> q.number.trim().lowercase() to audit }
-            val reAudited = correctedOutcome.result.questions.mapIndexed { index, q ->
-                val priorAudit = initialByNumber[q.number.trim().lowercase()]
-                    ?: if (correctedOutcome.result.questions.size == initialOutcome.integrityAudits.size) {
-                        initialOutcome.integrityAudits.getOrNull(index)
-                    } else {
-                        null
+            fun key(question: SolvedQuestion): String =
+                question.number.trim().lowercase().replace(Regex("\\s+"), "")
+
+            fun textKey(question: SolvedQuestion): String =
+                question.questionText.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+
+            val initialQuestions = initialOutcome.result.questions
+            val correctedQuestions = correctedOutcome.result.questions
+            val initialNumberCounts = initialQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
+            val remainingCorrectedByNumber = correctedQuestions
+                .filter { key(it).isNotBlank() }
+                .groupingBy(::key)
+                .eachCount()
+                .toMutableMap()
+            val remainingCorrectedByText = correctedQuestions
+                .map(::textKey)
+                .filter { it.isNotBlank() }
+                .groupingBy { it }
+                .eachCount()
+                .toMutableMap()
+
+            val missingIndices = initialQuestions.mapIndexedNotNull { index, original ->
+                val number = key(original)
+                val normalizedText = textKey(original)
+                val matched = when {
+                    number.isNotBlank() && initialNumberCounts[number] == 1 -> {
+                        val available = remainingCorrectedByNumber[number] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByNumber[number] = available - 1
+                            true
+                        } else false
                     }
+                    normalizedText.isNotBlank() -> {
+                        val available = remainingCorrectedByText[normalizedText] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByText[normalizedText] = available - 1
+                            true
+                        } else false
+                    }
+                    number.isNotBlank() -> {
+                        val available = remainingCorrectedByNumber[number] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByNumber[number] = available - 1
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+                if (matched) null else index
+            }
+
+            if (missingIndices.isNotEmpty()) {
+                Log.w(TAG, "Rejecting incomplete correction: omitted original question indices=$missingIndices")
+                val originalAudits = initialQuestions.mapIndexed { index, _ ->
+                    (initialOutcome.integrityAudits.getOrNull(index) ?: QuestionIntegrityAudit()).let { audit ->
+                        if (index in missingIndices) audit.copy(correctionOmitted = true) else audit
+                    }
+                }
+                return initialOutcome.copy(integrityAudits = originalAudits)
+            }
+
+            val initialAuditByNumber = initialQuestions
+                .zip(initialOutcome.integrityAudits)
+                .filter { (question, _) -> key(question).isNotBlank() }
+                .groupBy { (question, _) -> key(question) }
+                .filterValues { it.size == 1 }
+                .mapValues { it.value.single().second }
+
+            val reAudited = correctedQuestions.map { question ->
+                val priorAudit = initialAuditByNumber[key(question)]
                 auditQuestionIntegrity(
-                    question = q,
+                    question = question,
                     forceTrueFalseApplicable = priorAudit?.trueFalseApplicable == true,
                     forceMcqExpected = priorAudit?.mcqExpected == true,
                 )
             }
             return correctedOutcome.copy(integrityAudits = reAudited)
+        }
+
+        /**
+         * Builds a complete, ordered JSON baseline for correction prompts. The model must
+         * preserve all questions and may modify only the questions explicitly identified by
+         * deterministic validators.
+         */
+        internal fun buildCorrectionBaselineJson(outcome: ParsedAndValidatedSolution): String {
+            val root = JSONObject()
+            root.put("summaryTitle", outcome.result.title)
+            root.put("subject", outcome.result.subject)
+            root.put(
+                "detectedLanguage",
+                when (outcome.result.detectedLanguage) {
+                    PreferredLanguage.ARABIC -> "ARABIC"
+                    PreferredLanguage.ENGLISH -> "ENGLISH"
+                    else -> "MIXED"
+                }
+            )
+            val questions = JSONArray()
+            outcome.result.questions.forEachIndexed { index, question ->
+                val item = JSONObject()
+                item.put("questionNumber", question.number)
+                item.put("questionText", question.questionText)
+                item.put("finalAnswer", question.finalAnswer)
+                item.put("steps", JSONArray().apply {
+                    question.steps.forEach(::put)
+                })
+                item.put("confidenceNote", question.confidenceNote)
+                item.put("questionType", question.questionType)
+                if (question.blocksJson.isNotBlank()) {
+                    runCatching { JSONArray(question.blocksJson) }.getOrNull()?.let { item.put("blocks", it) }
+                }
+                val artifacts = outcome.result.questionArtifacts.getOrNull(index)
+                artifacts?.mathVerificationRawJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { JSONObject(raw) }.getOrNull()?.let { item.put("mathVerification", it) }
+                }
+                artifacts?.programmingVerificationRawJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { JSONObject(raw) }.getOrNull()?.let { item.put("programmingVerification", it) }
+                }
+                artifacts?.visualExtractionRawJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { JSONObject(raw) }.getOrNull()?.let { item.put("visualExtraction", it) }
+                }
+                questions.put(item)
+            }
+            root.put("questions", questions)
+            return root.toString()
         }
 
         internal const val COMPACT_SCHEMA_FALLBACK_NOTE =
