@@ -2102,7 +2102,7 @@ class GeminiPaperSolver internal constructor(
                 .eachCount()
                 .toMutableMap()
             val remainingCorrectedByQuestionText = correctedQuestions
-                .map { it.questionText.trim().lowercase().replace(Regex("[^\\\\p{L}\\\\p{N}]+"), " ") }
+                .map { it.questionText.trim().lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ") }
                 .filter { it.isNotBlank() }
                 .groupingBy { it }
                 .eachCount()
@@ -2110,7 +2110,7 @@ class GeminiPaperSolver internal constructor(
             val missingEntries = initialQuestions.mapIndexedNotNull { index, original ->
                 val number = key(original)
                 val questionTextKey = original.questionText.trim().lowercase()
-                    .replace(Regex("[^\\\\p{L}\\\\p{N}]+"), " ")
+                    .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
                 val matched = when {
                     number.isNotBlank() && initialNumberCounts[number] == 1 -> {
                         val available = remainingCorrectedByNumber[number] ?: 0
