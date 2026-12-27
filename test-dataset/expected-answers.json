@@ -1,0 +1,140 @@
+{
+  "math_001.jpg": {
+    "category": "Mathematics Exam - Calculus & Algebra",
+    "questions": [
+      {
+        "id": 1,
+        "type": "MCQ",
+        "question": "1. What is the derivative of f(x) = 3x^2 + 5x - 2?",
+        "expected_answer": "A"
+      },
+      {
+        "id": 2,
+        "type": "MCQ",
+        "question": "2. Solve for x: 2x + 7 = 19",
+        "expected_answer": "B"
+      },
+      {
+        "id": 3,
+        "type": "True/False",
+        "question": "3. The integral of cos(x) is sin(x) + C. (T / F)",
+        "expected_answer": "True"
+      }
+    ]
+  },
+  "physics_001.jpg": {
+    "category": "Physics Exam - Mechanics & Electricity",
+    "questions": [
+      {
+        "id": 1,
+        "type": "MCQ",
+        "question": "1. What is the SI unit of electrical resistance?",
+        "expected_answer": "C"
+      },
+      {
+        "id": 2,
+        "type": "MCQ",
+        "question": "2. According to Newton's second law, F equals:",
+        "expected_answer": "B"
+      },
+      {
+        "id": 3,
+        "type": "True/False",
+        "question": "3. Light travels faster in water than in a vacuum. (T / F)",
+        "expected_answer": "False"
+      }
+    ]
+  },
+  "programming_001.jpg": {
+    "category": "Computer Science - C++ & Data Structures",
+    "questions": [
+      {
+        "id": 1,
+        "type": "MCQ",
+        "question": "1. What is the time complexity of Binary Search?",
+        "expected_answer": "C"
+      },
+      {
+        "id": 2,
+        "type": "MCQ",
+        "question": "2. Which data structure follows LIFO order?",
+        "expected_answer": "B"
+      },
+      {
+        "id": 3,
+        "type": "True/False",
+        "question": "3. In C++, a pointer stores the memory address of a variable. (T / F)",
+        "expected_answer": "True"
+      }
+    ]
+  },
+  "mcq_001.jpg": {
+    "category": "General Systems Analysis - Multiple Choice",
+    "questions": [
+      {
+        "id": 1,
+        "type": "MCQ",
+        "question": "1. Which UML diagram shows interactions over time?",
+        "expected_answer": "B"
+      },
+      {
+        "id": 2,
+        "type": "MCQ",
+        "question": "2. Reduced cycle time in RAD results in:",
+        "expected_answer": "C"
+      },
+      {
+        "id": 3,
+        "type": "MCQ",
+        "question": "3. Which attribute uniquely identifies a database record?",
+        "expected_answer": "B"
+      }
+    ]
+  },
+  "true_false_001.jpg": {
+    "category": "Software Engineering - True or False",
+    "questions": [
+      {
+        "id": 1,
+        "type": "True/False",
+        "question": "1. Abstract classes can be directly instantiated. (T / F)",
+        "expected_answer": "False"
+      },
+      {
+        "id": 2,
+        "type": "True/False",
+        "question": "2. In DevSecOps, only testers are responsible for security. (T / F)",
+        "expected_answer": "False"
+      },
+      {
+        "id": 3,
+        "type": "True/False",
+        "question": "3. Open-ended questions are well suited for gathering opinions. (T / F)",
+        "expected_answer": "True"
+      }
+    ]
+  },
+  "mixed_questions_001.jpg": {
+    "category": "Mixed Exam - Statistics & Probability",
+    "questions": [
+      {
+        "id": 1,
+        "type": "MCQ",
+        "question": "1. If a fair coin is tossed twice, what is P(two heads)?",
+        "expected_answer": "B"
+      },
+      {
+        "id": 2,
+        "type": "MCQ",
+        "question": "2. The median of the set {3, 7, 9, 12, 15} is:",
+        "expected_answer": "B"
+      },
+      {
+        "id": 3,
+        "type": "True/False",
+        "question": "3. Variance can never be a negative number. (T / F)",
+        "expected_answer": "True"
+      }
+    ]
+  }
+}
