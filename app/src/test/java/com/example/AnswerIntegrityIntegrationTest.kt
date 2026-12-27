@@ -530,7 +530,7 @@ class AnswerIntegrityIntegrationTest {
             solution = CandidateSolution(
                 questionText = "Two multiple-choice questions",
                 steps = listOf("1. First question", "2. Second question"),
-                finalAnswer = "1. A\\n2. A",
+                finalAnswer = "1. A\n2. A",
                 metadata = mapOf("questionType" to "multiple_choice", "blocksJson" to blocks),
             ),
         )
