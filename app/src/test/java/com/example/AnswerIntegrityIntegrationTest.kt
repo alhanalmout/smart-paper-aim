@@ -641,7 +641,13 @@ class AnswerIntegrityIntegrationTest {
 
         val result = solver.solvePaperImage(testBitmap(), PreferredLanguage.ENGLISH).getOrThrow()
         assertEquals(2, result.questions.size)
-        val omitted = result.questions.first { it.number == "Q2" }
+        assertEquals(listOf("Q1", "Q2"), result.questions.map { it.number })
+        // The incomplete correction must be rejected as a whole: keep Q1's original
+        // answer rather than mixing corrected Q1 with stale Q2.
+        val retainedQ1 = result.questions[0]
+        assertEquals("True for 1.", retainedQ1.finalAnswer)
+        assertTrue(retainedQ1.finalAnswer.startsWith("[Requires Review]"))
+        val omitted = result.questions[1]
         assertEquals("Explain the purpose of an operating system.", omitted.questionText)
         assertTrue(omitted.finalAnswer.startsWith("[Requires Review]"))
         assertTrue(omitted.confidenceNote.contains("omitted from the correction response", ignoreCase = true))
