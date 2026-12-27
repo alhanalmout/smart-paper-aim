@@ -171,6 +171,7 @@ internal data class QuestionIntegrityAudit(
     val mcqExpected: Boolean = false,
     val trueFalseAudit: AnswerIntegrityValidator.TrueFalseAudit? = null,
     val mcqAudit: AnswerIntegrityValidator.McqAudit? = null,
+    val correctionOmitted: Boolean = false,
 ) {
     val isTrueFalseInconsistent: Boolean
         get() = trueFalseAudit?.status == AnswerIntegrityValidator.Status.INCONSISTENT
