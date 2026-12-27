@@ -186,9 +186,10 @@ internal data class QuestionIntegrityAudit(
             (mcqExpected && mcqAudit == null)
 
     val requiresReview: Boolean
-        get() = isTrueFalseInconsistent || isTrueFalseInsufficient || isMcqInconsistent || isMcqInsufficient
+        get() = correctionOmitted || isTrueFalseInconsistent || isTrueFalseInsufficient || isMcqInconsistent || isMcqInsufficient
 
     fun summaryIssues(): List<String> = buildList {
+        if (correctionOmitted) add("This question was omitted from the correction response; the original question is retained and the corrected result is not accepted.")
         if (isTrueFalseInconsistent || isTrueFalseInsufficient) {
             trueFalseAudit?.issues?.let(::addAll)
         }
@@ -2038,15 +2039,36 @@ class GeminiPaperSolver internal constructor(
             }
 
             val mcqAudit = when {
-                parsedMcqBlocks.size == 1 -> {
-                    val options = parsedMcqBlocks.single().options.map { opt ->
-                        AnswerIntegrityValidator.McqOption(
-                            label = opt.label,
-                            text = opt.text,
-                            isCorrect = opt.isCorrect,
+                parsedMcqBlocks.isNotEmpty() -> {
+                    val audits = parsedMcqBlocks.mapIndexed { index, block ->
+                        val options = block.options.map { opt ->
+                            AnswerIntegrityValidator.McqOption(label = opt.label, text = opt.text, isCorrect = opt.isCorrect)
+                        }
+                        val answerForBlock = if (parsedMcqBlocks.size == 1) question.finalAnswer
+                        else AnswerIntegrityValidator.extractIndexedMcqAnswer(question.finalAnswer, index)
+                        if (answerForBlock == null) {
+                            AnswerIntegrityValidator.McqAudit(
+                                status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                                expectedLabels = options.filter { it.isCorrect }.map { it.label },
+                                issues = listOf("Could not associate the final answer with MCQ block ${index + 1}; numbered per-block answers are required."),
+                            )
+                        } else CrossStepConsistencyLayer.auditMcqNormalized(answerForBlock, options)
+                    }
+                    when {
+                        audits.any { it.status == AnswerIntegrityValidator.Status.INCONSISTENT } ->
+                            audits.first { it.status == AnswerIntegrityValidator.Status.INCONSISTENT }
+                        audits.any { it.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA } ->
+                            AnswerIntegrityValidator.McqAudit(
+                                status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                                expectedLabels = audits.flatMap { it.expectedLabels },
+                                issues = audits.filter { it.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA }.flatMap { it.issues },
+                            )
+                        else -> AnswerIntegrityValidator.McqAudit(
+                            status = AnswerIntegrityValidator.Status.CONSISTENT,
+                            selectedLabel = audits.mapNotNull { it.selectedLabel }.joinToString(", "),
+                            expectedLabels = audits.flatMap { it.expectedLabels },
                         )
                     }
-                    CrossStepConsistencyLayer.auditMcqNormalized(question.finalAnswer, options)
                 }
                 forceMcqExpected -> AnswerIntegrityValidator.McqAudit(
                     status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
@@ -2057,7 +2079,7 @@ class GeminiPaperSolver internal constructor(
 
             return QuestionIntegrityAudit(
                 trueFalseApplicable = trueFalseApplicable,
-                mcqExpected = forceMcqExpected || parsedMcqBlocks.size == 1,
+                mcqExpected = forceMcqExpected || parsedMcqBlocks.isNotEmpty(),
                 trueFalseAudit = tfAudit,
                 mcqAudit = mcqAudit,
             )
@@ -2067,23 +2089,67 @@ class GeminiPaperSolver internal constructor(
             initialOutcome: ParsedAndValidatedSolution,
             correctedOutcome: ParsedAndValidatedSolution,
         ): ParsedAndValidatedSolution {
-            val initialByNumber = initialOutcome.result.questions
+            fun key(question: SolvedQuestion): String =
+                question.number.trim().lowercase().replace(Regex("\\s+"), "")
+
+            val initialQuestions = initialOutcome.result.questions
+            val correctedQuestions = correctedOutcome.result.questions
+            val correctedByNumber = correctedQuestions
+                .filter { key(it).isNotBlank() }
+                .groupBy(::key)
+                .filterValues { it.size == 1 }
+                .mapValues { it.value.single() }
+            val initialNumberCounts = initialQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
+            val missingEntries = initialQuestions.mapIndexedNotNull { index, original ->
+                val number = key(original)
+                if (number.isNotBlank() && initialNumberCounts[number] == 1 && correctedByNumber[number] == null) {
+                    index to original
+                } else null
+            }
+            val missingQuestions = missingEntries.map { it.second }
+            val initialAuditByNumber = initialQuestions
                 .zip(initialOutcome.integrityAudits)
-                .associate { (q, audit) -> q.number.trim().lowercase() to audit }
-            val reAudited = correctedOutcome.result.questions.mapIndexed { index, q ->
-                val priorAudit = initialByNumber[q.number.trim().lowercase()]
-                    ?: if (correctedOutcome.result.questions.size == initialOutcome.integrityAudits.size) {
-                        initialOutcome.integrityAudits.getOrNull(index)
-                    } else {
-                        null
-                    }
+                .filter { (question, _) -> key(question).isNotBlank() }
+                .groupBy { (question, _) -> key(question) }
+                .filterValues { it.size == 1 }
+                .mapValues { it.value.single().second }
+
+            val reAuditedCorrected = correctedQuestions.map { question ->
+                val priorAudit = initialAuditByNumber[key(question)]
                 auditQuestionIntegrity(
-                    question = q,
+                    question = question,
                     forceTrueFalseApplicable = priorAudit?.trueFalseApplicable == true,
                     forceMcqExpected = priorAudit?.mcqExpected == true,
                 )
             }
-            return correctedOutcome.copy(integrityAudits = reAudited)
+            val missingAudits = missingEntries.map { (_, question) ->
+                (initialAuditByNumber[key(question)] ?: QuestionIntegrityAudit()).copy(correctionOmitted = true)
+            }
+            fun <T> appendAlignedMissing(corrected: List<T>, original: List<T>): List<T> =
+                if (original.size == initialQuestions.size) {
+                    corrected + missingEntries.map { (index, _) -> original[index] }
+                } else corrected
+
+            // Preserve original questions and aligned validation artifacts omitted by the correction.
+            return correctedOutcome.copy(
+                result = correctedOutcome.result.copy(
+                    questions = correctedQuestions + missingQuestions,
+                    questionArtifacts = appendAlignedMissing(
+                        correctedOutcome.result.questionArtifacts,
+                        initialOutcome.result.questionArtifacts,
+                    ),
+                ),
+                validations = appendAlignedMissing(correctedOutcome.validations, initialOutcome.validations),
+                programmingValidations = appendAlignedMissing(
+                    correctedOutcome.programmingValidations,
+                    initialOutcome.programmingValidations,
+                ),
+                visualValidations = appendAlignedMissing(
+                    correctedOutcome.visualValidations,
+                    initialOutcome.visualValidations,
+                ),
+                integrityAudits = reAuditedCorrected + missingAudits,
+            )
         }
 
         internal const val COMPACT_SCHEMA_FALLBACK_NOTE =

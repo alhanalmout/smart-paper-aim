@@ -147,6 +147,21 @@ object AnswerIntegrityValidator {
         )
     }
 
+    /**
+     * Extracts the explicitly numbered MCQ answer for one block in a multi-question solution.
+     * Returns null when the answer cannot be associated unambiguously with that block.
+     */
+    fun extractIndexedMcqAnswer(finalAnswer: String, zeroBasedIndex: Int): String? {
+        if (finalAnswer.isBlank() || zeroBasedIndex < 0) return null
+        val questionNumber = zeroBasedIndex + 1
+        val pattern = Regex(
+            "(?im)(?:^|[\\n;,|])\\s*(?:q(?:uestion)?\\s*)?${questionNumber}\\s*[).:]\\s*(?:option\\s*)?([A-L])\\b"
+        )
+        val matches = pattern.findAll(finalAnswer).toList()
+        if (matches.size != 1) return null
+        return "${matches.single().groupValues[1]})"
+    }
+
     /** Checks that a selected MCQ option agrees with the option marked correct in structured data. */
     fun auditMcq(finalAnswer: String, options: List<McqOption>, allowMultipleCorrect: Boolean = false): McqAudit {
         if (finalAnswer.isBlank() || options.isEmpty()) {

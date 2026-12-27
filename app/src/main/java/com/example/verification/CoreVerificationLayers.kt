@@ -1052,7 +1052,7 @@ object CrossStepConsistencyLayer {
             }
         }
 
-        // 6. MCQ selected-option vs structured SolutionBlock.Mcq consistency via AnswerIntegrityValidator
+        // 6. Audit every structured MCQ block. Multi-block answers must be explicitly numbered.
         val blocksJson = context.solution.sourceQuestion?.blocksJson
             ?.takeIf { it.isNotBlank() }
             ?: context.solution.metadata["blocksJson"].orEmpty()
@@ -1065,28 +1065,40 @@ object CrossStepConsistencyLayer {
                 questionType = effectiveQuestionType,
             ).blocks.filterIsInstance<SolutionBlock.Mcq>()
 
-            if (parsedMcqBlocks.size == 1) {
-                val options = parsedMcqBlocks.single().options.map {
+            parsedMcqBlocks.forEachIndexed { index, block ->
+                val options = block.options.map {
                     AnswerIntegrityValidator.McqOption(label = it.label, text = it.text, isCorrect = it.isCorrect)
                 }
-                val mcqAudit = auditMcqNormalized(context.solution.finalAnswer, options)
+                val answerForBlock = if (parsedMcqBlocks.size == 1) context.solution.finalAnswer
+                else AnswerIntegrityValidator.extractIndexedMcqAnswer(context.solution.finalAnswer, index)
+                val mcqAudit = if (answerForBlock == null) {
+                    AnswerIntegrityValidator.McqAudit(
+                        status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                        expectedLabels = options.filter { it.isCorrect }.map { it.label },
+                        issues = listOf("Could not associate the final answer with MCQ block ${index + 1}; numbered per-block answers are required."),
+                    )
+                } else auditMcqNormalized(answerForBlock, options)
+
+                val suffix = if (parsedMcqBlocks.size == 1) "" else "_${index + 1}"
+                val targetId = if (parsedMcqBlocks.size == 1) "final_answer:mcq" else "final_answer:mcq:${index + 1}"
                 when (mcqAudit.status) {
                     AnswerIntegrityValidator.Status.INCONSISTENT -> {
                         val detail = mcqAudit.issues.joinToString(" ")
                         issues.add(detail)
                         evidence.add(
                             VerificationEvidence(
-                                evidenceId = "ev_xstep_mcq_contradiction",
+                                evidenceId = "ev_xstep_mcq_contradiction$suffix",
                                 layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
-                                targetId = "final_answer:mcq",
-                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                targetId = targetId,
+                                whatWasChecked = "MCQ block ${index + 1} selected-option vs structured correct option",
                                 verificationMethod = "AnswerIntegrityValidator.auditMcq",
                                 inputs = mapOf(
+                                    "block_index" to (index + 1).toString(),
                                     "selected_label" to mcqAudit.selectedLabel.orEmpty(),
                                     "expected_labels" to mcqAudit.expectedLabels.joinToString(", "),
                                 ),
-                                expectedConditions = "Final answer must match structured isCorrect option (${mcqAudit.expectedLabels.joinToString(", ")}).",
-                                actualResult = context.solution.finalAnswer,
+                                expectedConditions = "Final answer for this MCQ block must match structured isCorrect option (${mcqAudit.expectedLabels.joinToString(", ")}).",
+                                actualResult = answerForBlock ?: context.solution.finalAnswer,
                                 supportingDetail = detail,
                                 provenance = "AnswerIntegrityValidator",
                                 reliability = EvidenceReliability.INDEPENDENT_DETERMINISTIC,
@@ -1097,19 +1109,20 @@ object CrossStepConsistencyLayer {
                     }
                     AnswerIntegrityValidator.Status.INSUFFICIENT_DATA -> {
                         val detail = mcqAudit.issues.joinToString(" ")
-                            .ifBlank { "Structured MCQ option consistency could not be determined." }
+                            .ifBlank { "Structured MCQ block consistency could not be determined." }
                         issues.add(detail)
                         evidence.add(
                             VerificationEvidence(
-                                evidenceId = "ev_xstep_mcq_insufficient",
+                                evidenceId = "ev_xstep_mcq_insufficient$suffix",
                                 layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
-                                targetId = "final_answer:mcq",
-                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                targetId = targetId,
+                                whatWasChecked = "MCQ block ${index + 1} selected-option vs structured correct option",
                                 verificationMethod = "AnswerIntegrityValidator.auditMcq",
-                                actualResult = context.solution.finalAnswer.ifBlank { "Missing final answer" },
+                                inputs = mapOf("block_index" to (index + 1).toString()),
+                                actualResult = answerForBlock ?: context.solution.finalAnswer.ifBlank { "Missing or unassociated final answer" },
                                 supportingDetail = detail,
                                 provenance = "AnswerIntegrityValidator",
-                                limitations = listOf("Structured MCQ options did not allow unambiguous structural agreement verification."),
+                                limitations = listOf("Structured MCQ options or their corresponding numbered final answer did not allow unambiguous structural agreement verification."),
                                 reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
                                 status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
                                 severity = VerificationSeverity.WARNING,
@@ -1119,13 +1132,17 @@ object CrossStepConsistencyLayer {
                     AnswerIntegrityValidator.Status.CONSISTENT -> {
                         evidence.add(
                             VerificationEvidence(
-                                evidenceId = "ev_xstep_mcq_consistent",
+                                evidenceId = "ev_xstep_mcq_consistent$suffix",
                                 layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
-                                targetId = "final_answer:mcq",
-                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                targetId = targetId,
+                                whatWasChecked = "MCQ block ${index + 1} selected-option vs structured correct option",
                                 verificationMethod = "AnswerIntegrityValidator.auditMcq",
+                                inputs = mapOf(
+                                    "block_index" to (index + 1).toString(),
+                                    "selected_label" to mcqAudit.selectedLabel.orEmpty(),
+                                ),
                                 actualResult = "Consistent (${mcqAudit.selectedLabel.orEmpty()})",
-                                supportingDetail = "Final answer selects option ${mcqAudit.selectedLabel.orEmpty()}, agreeing with structured MCQ data.",
+                                supportingDetail = "Final answer for MCQ block ${index + 1} agrees with its structured correct option.",
                                 provenance = "AnswerIntegrityValidator",
                                 limitations = listOf("Structural MCQ consistency confirms agreement with structured options only; it does NOT independently verify factual or scientific truth."),
                                 reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,

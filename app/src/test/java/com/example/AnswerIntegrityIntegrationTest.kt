@@ -510,4 +510,141 @@ class AnswerIntegrityIntegrationTest {
         assertEquals("ROM holds runtime heap", mcq.options[1].text)
         assertEquals("RAM is volatile. ROM is non-volatile.", mcq.explanation)
     }
+
+    @Test
+    fun crossStepLayer_multipleMcqBlocks_auditsEveryNumberedBlockAndFindsMismatchInSecond() {
+        val blocks = """
+            [
+              {"type": "mcq", "question": "Question one", "options": [
+                {"label": "A", "text": "First correct answer", "isCorrect": true},
+                {"label": "B", "text": "First distractor", "isCorrect": false}
+              ]},
+              {"type": "mcq", "question": "Question two", "options": [
+                {"label": "A", "text": "Second distractor", "isCorrect": false},
+                {"label": "B", "text": "Second correct answer", "isCorrect": true}
+              ]}
+            ]
+        """.trimIndent()
+        val ctx = coordinator.buildContext(
+            problemInput = ProblemInput(problemText = "Two multiple-choice questions", questionTypeHint = "multiple_choice"),
+            solution = CandidateSolution(
+                questionText = "Two multiple-choice questions",
+                steps = listOf("1. First question", "2. Second question"),
+                finalAnswer = "1. A\\n2. A",
+                metadata = mapOf("questionType" to "multiple_choice", "blocksJson" to blocks),
+            ),
+        )
+
+        val outcome = CrossStepConsistencyLayer.verify(ctx, emptyList(), emptyList())
+        assertEquals(ConsolidatedVerificationStatus.INVALID, outcome.status)
+        assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_mcq_consistent_1" })
+        val secondBlockMismatch = outcome.evidence.first { it.evidenceId == "ev_xstep_mcq_contradiction_2" }
+        assertEquals("final_answer:mcq:2", secondBlockMismatch.targetId)
+        assertTrue(secondBlockMismatch.supportingDetail.contains("Final answer selects A"))
+    }
+
+    @Test
+    fun crossStepLayer_multipleMcqBlocks_withoutNumberedAnswersFailsClosedForEveryBlock() {
+        val blocks = """
+            [
+              {"type": "mcq", "question": "Question one", "options": [
+                {"label": "A", "text": "Correct one", "isCorrect": true},
+                {"label": "B", "text": "Wrong one", "isCorrect": false}
+              ]},
+              {"type": "mcq", "question": "Question two", "options": [
+                {"label": "A", "text": "Wrong two", "isCorrect": false},
+                {"label": "B", "text": "Correct two", "isCorrect": true}
+              ]}
+            ]
+        """.trimIndent()
+        val ctx = coordinator.buildContext(
+            problemInput = ProblemInput(problemText = "Two MCQs", questionTypeHint = "multiple_choice"),
+            solution = CandidateSolution(
+                questionText = "Two MCQs",
+                finalAnswer = "A",
+                metadata = mapOf("questionType" to "multiple_choice", "blocksJson" to blocks),
+            ),
+        )
+
+        val outcome = CrossStepConsistencyLayer.verify(ctx, emptyList(), emptyList())
+        assertEquals(ConsolidatedVerificationStatus.INSUFFICIENT_DATA, outcome.status)
+        assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_mcq_insufficient_1" })
+        assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_mcq_insufficient_2" })
+    }
+
+    @Test
+    fun solverCorrection_whenCorrectionOmitsOriginalQuestion_retainsAndFlagsOmittedQuestion() = runTest {
+        val initialJson = """
+            {
+              "summaryTitle": "Mixed Questions",
+              "subject": "General Academic",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q1",
+                  "questionText": "1. RAM is volatile. 2. ROM is writable in normal execution.",
+                  "finalAnswer": "True for 1.",
+                  "steps": [
+                    "1. RAM loses data without power → True",
+                    "2. Standard ROM is read-only → False"
+                  ],
+                  "confidenceNote": "",
+                  "questionType": "true_false"
+                },
+                {
+                  "questionNumber": "Q2",
+                  "questionText": "Explain the purpose of an operating system.",
+                  "finalAnswer": "It manages hardware and software resources.",
+                  "steps": ["It coordinates system resources."],
+                  "confidenceNote": "",
+                  "questionType": "theory"
+                }
+              ]
+            }
+        """.trimIndent()
+        val correctionJson = """
+            {
+              "summaryTitle": "Mixed Questions",
+              "subject": "General Academic",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q1",
+                  "questionText": "1. RAM is volatile. 2. ROM is writable in normal execution.",
+                  "finalAnswer": "True for 1; False for 2.",
+                  "steps": [
+                    "1. RAM loses data without power → True",
+                    "2. Standard ROM is read-only → False"
+                  ],
+                  "confidenceNote": "",
+                  "questionType": "true_false"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val solver = GeminiPaperSolver { mode, _, _ ->
+            when (mode) {
+                SolverAttemptMode.PRIMARY_ADAPTIVE -> SolverStreamOutcome(
+                    text = initialJson,
+                    finishReason = FinishReason.STOP,
+                    modelUsed = mode.modelName,
+                )
+                SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION -> SolverStreamOutcome(
+                    text = correctionJson,
+                    finishReason = FinishReason.STOP,
+                    modelUsed = mode.modelName,
+                )
+                else -> error("Unexpected mode: $mode")
+            }
+        }
+
+        val result = solver.solvePaperImage(testBitmap(), PreferredLanguage.ENGLISH).getOrThrow()
+        assertEquals(2, result.questions.size)
+        val omitted = result.questions.first { it.number == "Q2" }
+        assertEquals("Explain the purpose of an operating system.", omitted.questionText)
+        assertTrue(omitted.finalAnswer.startsWith("[Requires Review]"))
+        assertTrue(omitted.confidenceNote.contains("omitted from the correction response", ignoreCase = true))
+    }
+
 }
