@@ -2094,18 +2094,47 @@ class GeminiPaperSolver internal constructor(
 
             val initialQuestions = initialOutcome.result.questions
             val correctedQuestions = correctedOutcome.result.questions
-            val correctedByNumber = correctedQuestions
-                .filter { key(it).isNotBlank() }
-                .groupBy(::key)
-                .filterValues { it.size == 1 }
-                .mapValues { it.value.single() }
             val initialNumberCounts = initialQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
-            val correctedNumberCounts = correctedQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
+            val remainingCorrectedByNumber = correctedQuestions
+                .filter { key(it).isNotBlank() }
+                .groupingBy(::key)
+                .eachCount()
+                .toMutableMap()
+            val remainingCorrectedByQuestionText = correctedQuestions
+                .map { it.questionText.trim().lowercase().replace(Regex("[^\\\\p{L}\\\\p{N}]+"), " ") }
+                .filter { it.isNotBlank() }
+                .groupingBy { it }
+                .eachCount()
+                .toMutableMap()
             val missingEntries = initialQuestions.mapIndexedNotNull { index, original ->
                 val number = key(original)
-                val definitelyOmitted = number.isNotBlank() &&
-                    initialNumberCounts[number] == 1 && correctedNumberCounts[number] == 0
-                if (definitelyOmitted) index to original else null
+                val questionTextKey = original.questionText.trim().lowercase()
+                    .replace(Regex("[^\\\\p{L}\\\\p{N}]+"), " ")
+                val matched = when {
+                    number.isNotBlank() && initialNumberCounts[number] == 1 -> {
+                        val available = remainingCorrectedByNumber[number] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByNumber[number] = available - 1
+                            true
+                        } else false
+                    }
+                    questionTextKey.isNotBlank() -> {
+                        val available = remainingCorrectedByQuestionText[questionTextKey] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByQuestionText[questionTextKey] = available - 1
+                            true
+                        } else false
+                    }
+                    number.isNotBlank() -> {
+                        val available = remainingCorrectedByNumber[number] ?: 0
+                        if (available > 0) {
+                            remainingCorrectedByNumber[number] = available - 1
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+                if (matched) null else index to original
             }
             val missingQuestions = missingEntries.map { it.second }
             val initialAuditByNumber = initialQuestions
