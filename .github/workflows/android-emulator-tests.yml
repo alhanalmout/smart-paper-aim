@@ -1,0 +1,176 @@
+name: Android Emulator Tests
+
+on:
+  push:
+    branches: [main, master, feature/cloud-android-testing]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator-smoke-test:
+    name: Build, install, launch and capture Android app
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: 'platform-tools,emulator,build-tools;36.0.0,platforms;android-37.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Restore optional Firebase configuration
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > app/google-services.json
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = json.loads(Path("app/google-services.json").read_text())
+          packages = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in config.get("client", [])]
+          expected = "com.aistudio.smartpaperai.krmxpt"
+          if expected not in packages:
+              raise SystemExit(f"Firebase package mismatch: expected {expected}, found {packages}")
+          print(f"Firebase configuration verified for {expected}.")
+          PY
+            echo "Firebase configuration restored and validated."
+          else
+            echo "::notice::Firebase secret is absent; this run will verify the offline-capable app path only."
+          fi
+
+      - name: Prepare debug signing keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run JVM unit tests and assemble debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Run instrumented tests and verify app launch on headless emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: >-
+            -no-window
+            -gpu swiftshader_indirect
+            -no-snapshot
+            -noaudio
+            -no-boot-anim
+            -camera-back none
+            -camera-front none
+          disable-animations: true
+          script: |
+            mkdir -p artifacts
+            TEST_EXIT=0
+            APP_ID="com.aistudio.smartpaperai.krmxpt"
+
+            ./gradlew :app:connectedDebugAndroidTest --no-daemon --stacktrace || TEST_EXIT=$?
+
+            adb shell am force-stop "$APP_ID" || true
+            adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 || true
+            for attempt in $(seq 1 20); do
+              APP_PID=$(adb shell pidof "$APP_ID" 2>/dev/null | tr -d '\r' || true)
+              [ -n "$APP_PID" ] && break
+              sleep 2
+            done
+
+            adb shell screencap -p /sdcard/smart-paper-ai-home.png || true
+            adb pull /sdcard/smart-paper-ai-home.png artifacts/home-screen.png || true
+            adb logcat -d -t 15000 > artifacts/logcat.txt || true
+            adb shell dumpsys activity activities > artifacts/activity-state.txt || true
+            adb shell pm list packages > artifacts/installed-packages.txt || true
+            printf '%s\n' "${APP_PID:-}" > artifacts/app-pid.txt
+
+            if [ -z "${APP_PID:-}" ]; then
+              echo "::error::App process did not start: $APP_ID"
+              TEST_EXIT=1
+            fi
+            if [ ! -s artifacts/home-screen.png ]; then
+              echo "::error::App screenshot was not captured."
+              TEST_EXIT=1
+            fi
+
+            if [ -d app/build/reports/androidTests/connected ]; then
+              cp -R app/build/reports/androidTests/connected artifacts/instrumentation-report
+            fi
+            if [ -d app/build/outputs/androidTest-results/connected ]; then
+              cp -R app/build/outputs/androidTest-results/connected artifacts/instrumentation-results
+            fi
+
+            {
+              echo "## Android Emulator Smoke Test"
+              echo "- Instrumentation exit code: $TEST_EXIT"
+              echo "- Emulator: API 35 / Google APIs / x86_64"
+              echo "- Application ID: $APP_ID"
+              echo "- App process: ${APP_PID:-NOT_STARTED}"
+              if [ -s artifacts/home-screen.png ]; then
+                echo "- Screenshot: captured"
+              else
+                echo "- Screenshot: missing"
+              fi
+              echo "- Scope: build, existing instrumentation tests, install/launch and screenshot; no real Gemini answer validation."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            exit "$TEST_EXIT"
+
+      - name: Upload emulator screenshots, test reports and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: smart-paper-ai-emulator-report
+          path: |
+            artifacts/**
+            app/build/reports/tests/**
+            app/build/reports/androidTests/**
+            app/build/outputs/androidTest-results/**
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload Debug APK
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: smart-paper-ai-emulator-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up temporary signing and Firebase material
+        if: always()
+        run: rm -f debug.keystore app/google-services.json
