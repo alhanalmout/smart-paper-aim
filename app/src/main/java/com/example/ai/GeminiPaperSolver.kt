@@ -2100,11 +2100,13 @@ class GeminiPaperSolver internal constructor(
                 .filterValues { it.size == 1 }
                 .mapValues { it.value.single() }
             val initialNumberCounts = initialQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
+            val correctedNumberCounts = correctedQuestions.filter { key(it).isNotBlank() }.groupingBy(::key).eachCount()
             val missingEntries = initialQuestions.mapIndexedNotNull { index, original ->
                 val number = key(original)
-                if (number.isNotBlank() && initialNumberCounts[number] == 1 && correctedByNumber[number] == null) {
-                    index to original
-                } else null
+                val numberIsUniqueOnBothSides = number.isNotBlank() &&
+                    initialNumberCounts[number] == 1 && correctedNumberCounts[number] == 1
+                val matchedByNumber = numberIsUniqueOnBothSides && correctedByNumber[number] != null
+                if (!matchedByNumber) index to original else null
             }
             val missingQuestions = missingEntries.map { it.second }
             val initialAuditByNumber = initialQuestions
