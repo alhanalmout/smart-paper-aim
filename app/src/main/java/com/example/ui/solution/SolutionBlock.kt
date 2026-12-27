@@ -15,6 +15,7 @@ enum class QuestionDomain(
     CPU_SCHEDULING("cpu_scheduling", "CPU Scheduling", "جدولة المعالج"),
     NETWORKING("networking", "Networking", "شبكات"),
     MULTIPLE_CHOICE("multiple_choice", "Multiple Choice", "اختيار من متعدد"),
+    TRUE_FALSE("true_false", "True / False", "صح أم خطأ"),
     THEORY("theory", "Theory", "سؤال نظري"),
     GENERAL("general", "General", "عام");
 
@@ -30,6 +31,7 @@ enum class QuestionDomain(
                 normalized in setOf("cpu_scheduling", "scheduling", "os_scheduling", "operating_systems", "جدولة", "جدولة_المعالج") -> CPU_SCHEDULING
                 normalized in setOf("networking", "network", "networks", "شبكات") -> NETWORKING
                 normalized in setOf("multiple_choice", "mcq", "choice", "اختيار_من_متعدد") -> MULTIPLE_CHOICE
+                normalized in setOf("true_false", "truefalse", "true_or_false", "true/false", "tf", "t/f", "boolean", "bool", "yes_no", "صح_وخطأ", "صواب_وخطأ") -> TRUE_FALSE
                 normalized in setOf("theory", "theoretical", "essay", "conceptual", "نظري", "سؤال_نظري") -> THEORY
                 else -> entries.firstOrNull { it.key == normalized } ?: GENERAL
             }

@@ -322,6 +322,7 @@ object ProgrammingSolutionValidator {
             QuestionDomain.CPU_SCHEDULING,
             QuestionDomain.NETWORKING,
             QuestionDomain.MULTIPLE_CHOICE,
+            QuestionDomain.TRUE_FALSE,
             QuestionDomain.THEORY,
         )
     }

@@ -1,11 +1,15 @@
 package com.example.verification
 
+import com.example.ai.ProgrammingSolutionValidator
 import com.example.ai.VisualUncertaintyLevel
 import com.example.ai.VisualUnderstandingValidator
 import com.example.ai.VisualValidationStatus
 import com.example.orchestrator.AcademicDomain
 import com.example.orchestrator.ConsolidatedVerificationStatus
 import com.example.orchestrator.TaskIntent
+import com.example.ui.solution.AdaptiveSolutionParser
+import com.example.ui.solution.QuestionDomain
+import com.example.ui.solution.SolutionBlock
 import com.example.tools.NumericalComputationTool
 import com.example.tools.ToolExecutionManager
 import com.example.tools.ToolExecutionStatus
@@ -959,31 +963,179 @@ object CrossStepConsistencyLayer {
             }
         }
 
-        // 5. True/False list consistency between steps and final answer
-        val tfAudit = detectTrueFalseDiscrepancies(context.solution.steps, context.solution.finalAnswer)
-        if (tfAudit != null && !tfAudit.isConsistent) {
-            issues.add(tfAudit.summaryMessage)
-            evidence.add(
-                VerificationEvidence(
-                    evidenceId = "ev_xstep_tf_contradiction",
-                    layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
-                    targetId = "final_answer:true_false",
-                    whatWasChecked = "True/False verdict consistency between step-by-step items and final answer summary",
-                    verificationMethod = "true_false_list_cross_check",
-                    inputs = mapOf(
-                        "contradicting_true_claimed_false" to tfAudit.contradictingTrueClaimedFalse.joinToString(", "),
-                        "contradicting_false_claimed_true" to tfAudit.contradictingFalseClaimedTrue.joinToString(", "),
-                        "missing_false_items" to tfAudit.missingFalseItems.joinToString(", "),
-                    ),
-                    expectedConditions = tfAudit.expectedFalseSummary,
-                    actualResult = context.solution.finalAnswer,
-                    supportingDetail = tfAudit.summaryMessage,
-                    provenance = "CrossStepConsistencyLayer",
-                    reliability = EvidenceReliability.INDEPENDENT_DETERMINISTIC,
-                    status = ConsolidatedVerificationStatus.INVALID,
-                    severity = VerificationSeverity.CRITICAL,
-                )
+        // 5. True/False consistency between steps and final answer via AnswerIntegrityValidator
+        val effectiveQuestionType = context.solution.metadata["questionType"]
+            ?.takeIf { it.isNotBlank() }
+            ?: context.solution.sourceQuestion?.questionType?.takeIf { it.isNotBlank() }
+            ?: context.problemInput.questionTypeHint
+        val effectiveQuestionText = context.solution.questionText.ifBlank { context.problemInput.problemText }
+        val tfAudit = AnswerIntegrityValidator.auditTrueFalse(context.solution.steps, context.solution.finalAnswer)
+        val isRecognizedTf = QuestionDomain.fromRaw(effectiveQuestionType) == QuestionDomain.TRUE_FALSE ||
+            ProgrammingSolutionValidator.isTrueFalseQuestion(
+                questionText = effectiveQuestionText,
+                finalAnswer = context.solution.finalAnswer,
+                questionType = effectiveQuestionType,
             )
+        val singleStatementBooleanTf = isSingleStatementBooleanTrueFalse(
+            questionText = effectiveQuestionText,
+            steps = context.solution.steps,
+            finalAnswer = context.solution.finalAnswer,
+        )
+        when {
+            tfAudit.status == AnswerIntegrityValidator.Status.INCONSISTENT -> {
+                val detail = "True/False mismatch: ${tfAudit.issues.joinToString(" ")}"
+                issues.add(detail)
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_xstep_tf_contradiction",
+                        layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                        targetId = "final_answer:true_false",
+                        whatWasChecked = "True/False verdict consistency between step-by-step items and final answer summary",
+                        verificationMethod = "AnswerIntegrityValidator.auditTrueFalse",
+                        inputs = mapOf(
+                            "expected_true" to tfAudit.expectedTrueItems.joinToString(", "),
+                            "expected_false" to tfAudit.expectedFalseItems.joinToString(", "),
+                            "claimed_true" to tfAudit.claimedTrueItems.joinToString(", "),
+                            "claimed_false" to tfAudit.claimedFalseItems.joinToString(", "),
+                        ),
+                        expectedConditions = formatExpectedFalseSummary(
+                            expectedFalse = tfAudit.expectedFalseItems,
+                            arabicMode = isArabicText(context.solution.finalAnswer) || context.solution.steps.any(::isArabicText),
+                        ),
+                        actualResult = context.solution.finalAnswer,
+                        supportingDetail = detail,
+                        provenance = "AnswerIntegrityValidator",
+                        reliability = EvidenceReliability.INDEPENDENT_DETERMINISTIC,
+                        status = ConsolidatedVerificationStatus.INVALID,
+                        severity = VerificationSeverity.CRITICAL,
+                    )
+                )
+            }
+            tfAudit.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA && isRecognizedTf && !singleStatementBooleanTf -> {
+                val detail = tfAudit.issues.joinToString(" ")
+                    .ifBlank { "True/False question could not be audited structurally." }
+                issues.add(detail)
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_xstep_tf_insufficient",
+                        layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                        targetId = "final_answer:true_false",
+                        whatWasChecked = "True/False verdict extractability and summary structure",
+                        verificationMethod = "AnswerIntegrityValidator.auditTrueFalse",
+                        actualResult = context.solution.finalAnswer.ifBlank { "Missing final answer" },
+                        supportingDetail = detail,
+                        provenance = "AnswerIntegrityValidator",
+                        limitations = listOf("Recognized True/False question could not be structurally audited between steps and final answer."),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
+                        severity = VerificationSeverity.WARNING,
+                    )
+                )
+            }
+            tfAudit.status == AnswerIntegrityValidator.Status.CONSISTENT -> {
+                evidence.add(
+                    VerificationEvidence(
+                        evidenceId = "ev_xstep_tf_consistent",
+                        layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                        targetId = "final_answer:true_false",
+                        whatWasChecked = "True/False verdict consistency between steps and final answer",
+                        verificationMethod = "AnswerIntegrityValidator.auditTrueFalse",
+                        actualResult = "Consistent (${tfAudit.expectedTrueItems.size} True, ${tfAudit.expectedFalseItems.size} False)",
+                        supportingDetail = "Final answer summary aligns with all numbered True/False step verdicts.",
+                        provenance = "AnswerIntegrityValidator",
+                        limitations = listOf("Internal True/False consistency does not independently verify factual correctness of each statement."),
+                        reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                        status = ConsolidatedVerificationStatus.UNVERIFIED,
+                        severity = VerificationSeverity.INFO,
+                    )
+                )
+            }
+        }
+
+        // 6. MCQ selected-option vs structured SolutionBlock.Mcq consistency via AnswerIntegrityValidator
+        val blocksJson = context.solution.sourceQuestion?.blocksJson
+            ?.takeIf { it.isNotBlank() }
+            ?: context.solution.metadata["blocksJson"].orEmpty()
+        if (blocksJson.isNotBlank()) {
+            val parsedMcqBlocks = AdaptiveSolutionParser.parse(
+                blocksJson = blocksJson,
+                steps = context.solution.steps,
+                finalAnswer = context.solution.finalAnswer,
+                questionText = effectiveQuestionText,
+                questionType = effectiveQuestionType,
+            ).blocks.filterIsInstance<SolutionBlock.Mcq>()
+
+            if (parsedMcqBlocks.size == 1) {
+                val options = parsedMcqBlocks.single().options.map {
+                    AnswerIntegrityValidator.McqOption(label = it.label, text = it.text, isCorrect = it.isCorrect)
+                }
+                val mcqAudit = auditMcqNormalized(context.solution.finalAnswer, options)
+                when (mcqAudit.status) {
+                    AnswerIntegrityValidator.Status.INCONSISTENT -> {
+                        val detail = mcqAudit.issues.joinToString(" ")
+                        issues.add(detail)
+                        evidence.add(
+                            VerificationEvidence(
+                                evidenceId = "ev_xstep_mcq_contradiction",
+                                layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                                targetId = "final_answer:mcq",
+                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                verificationMethod = "AnswerIntegrityValidator.auditMcq",
+                                inputs = mapOf(
+                                    "selected_label" to mcqAudit.selectedLabel.orEmpty(),
+                                    "expected_labels" to mcqAudit.expectedLabels.joinToString(", "),
+                                ),
+                                expectedConditions = "Final answer must match structured isCorrect option (${mcqAudit.expectedLabels.joinToString(", ")}).",
+                                actualResult = context.solution.finalAnswer,
+                                supportingDetail = detail,
+                                provenance = "AnswerIntegrityValidator",
+                                reliability = EvidenceReliability.INDEPENDENT_DETERMINISTIC,
+                                status = ConsolidatedVerificationStatus.INVALID,
+                                severity = VerificationSeverity.CRITICAL,
+                            )
+                        )
+                    }
+                    AnswerIntegrityValidator.Status.INSUFFICIENT_DATA -> {
+                        val detail = mcqAudit.issues.joinToString(" ")
+                            .ifBlank { "Structured MCQ option consistency could not be determined." }
+                        issues.add(detail)
+                        evidence.add(
+                            VerificationEvidence(
+                                evidenceId = "ev_xstep_mcq_insufficient",
+                                layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                                targetId = "final_answer:mcq",
+                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                verificationMethod = "AnswerIntegrityValidator.auditMcq",
+                                actualResult = context.solution.finalAnswer.ifBlank { "Missing final answer" },
+                                supportingDetail = detail,
+                                provenance = "AnswerIntegrityValidator",
+                                limitations = listOf("Structured MCQ options did not allow unambiguous structural agreement verification."),
+                                reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                                status = ConsolidatedVerificationStatus.INSUFFICIENT_DATA,
+                                severity = VerificationSeverity.WARNING,
+                            )
+                        )
+                    }
+                    AnswerIntegrityValidator.Status.CONSISTENT -> {
+                        evidence.add(
+                            VerificationEvidence(
+                                evidenceId = "ev_xstep_mcq_consistent",
+                                layer = VerificationLayer.CROSS_STEP_CONSISTENCY,
+                                targetId = "final_answer:mcq",
+                                whatWasChecked = "MCQ final answer selection vs structured SolutionBlock.Mcq correct option",
+                                verificationMethod = "AnswerIntegrityValidator.auditMcq",
+                                actualResult = "Consistent (${mcqAudit.selectedLabel.orEmpty()})",
+                                supportingDetail = "Final answer selects option ${mcqAudit.selectedLabel.orEmpty()}, agreeing with structured MCQ data.",
+                                provenance = "AnswerIntegrityValidator",
+                                limitations = listOf("Structural MCQ consistency confirms agreement with structured options only; it does NOT independently verify factual or scientific truth."),
+                                reliability = EvidenceReliability.STRUCTURAL_CONSISTENCY_ONLY,
+                                status = ConsolidatedVerificationStatus.UNVERIFIED,
+                                severity = VerificationSeverity.INFO,
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         if (evidence.isEmpty()) {
@@ -1024,24 +1176,50 @@ object CrossStepConsistencyLayer {
         val summaryMessage: String,
     )
 
-    private val LEADING_ITEM_NUMBER_REGEX = Regex("^\\s*(?:Q\\s*)?\\(?(\\d{1,3})\\)?[.):\\-\\s]")
-    private val ARROW_VERDICT_REGEX = Regex(
-        "(?:->|→|←)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+    private val LEADING_ITEM_NUMBER_REGEX = Regex("^\\s*(?:Q\\s*)?\\(?(\\d{1,3})\\)?[.):\\-\\s]+")
+    private val ARROW_OR_COLON_VERDICT_REGEX = Regex(
+        "(?:->|→|←|:|—|–)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
         RegexOption.IGNORE_CASE,
     )
-    private val SEP_VERDICT_REGEX = Regex(
-        "(?::|—|–)\\s*\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+    private val SINGLE_BOOLEAN_ANSWER_REGEX = Regex(
+        "^\\s*(?:(?:Q\\s*)?\\(?\\d{1,3}[A-Za-z]?\\)?[.):\\-\\s]+)?\\*{0,2}(?:true|false|t|f|صح|صحيح|صواب|خطأ|خاطئ)\\*{0,2}\\s*[.]?\\s*$",
         RegexOption.IGNORE_CASE,
     )
-    private val LEADING_VERDICT_REGEX = Regex(
-        "^\\s*(?:(?:Q\\s*)?\\(?\\d{1,3}\\)?[.):\\-\\s]+)?\\*{0,2}\\s*(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?=$|[\\s.,;()\\[\\]*—–:\\-])",
+    private val LEADING_Q_PREFIX_FOR_MCQ = Regex(
+        "^\\s*(?:Q\\s*)?\\d{1,3}[A-Za-z]?\\s*[:.)\\-]\\s*(.+)$",
         RegexOption.IGNORE_CASE,
     )
-    private val FINAL_ANSWER_TF_CLAUSE_REGEX = Regex(
-        "(?:^|[\\s,;|(\\[])(?:ال)?(true|false|صح|صحيح|صواب|خطأ|خاطئ)(?:\\s*(?:for|في|لـ|items?|are|statements?)?\\s*[:\\-]\\s*|\\s+(?:for|في)\\s+)(\\d+(?:\\s*-\\s*\\d+)?(?:\\s*(?:,|and|و)\\s*\\d+(?:\\s*-\\s*\\d+)?)*)(?=\\s*(?:$|[.;|)\\]\\n]|(?:,|and|و)?\\s*(?:ال)?(?:true|false|صح|صحيح|صواب|خطأ|خاطئ)(?:\\s*[:\\-]|\\s+(?:for|في)\\b)))",
+    private val STANDALONE_OPTION_LETTER = Regex(
+        "^\\s*(?:option\\s*)?\\(?([A-L])\\)?(?:\\s*[—\\-]\\s*.*)?$",
         RegexOption.IGNORE_CASE,
     )
-    private val RANGE_OR_SINGLE_NUM_REGEX = Regex("(\\d+)(?:\\s*-\\s*(\\d+))?")
+
+    internal fun auditMcqNormalized(
+        finalAnswer: String,
+        options: List<AnswerIntegrityValidator.McqOption>,
+        allowMultipleCorrect: Boolean = false,
+    ): AnswerIntegrityValidator.McqAudit {
+        val direct = AnswerIntegrityValidator.auditMcq(finalAnswer, options, allowMultipleCorrect)
+        if (direct.status != AnswerIntegrityValidator.Status.INSUFFICIENT_DATA) {
+            return direct
+        }
+        val trimmed = finalAnswer.trim()
+        val stripped = LEADING_Q_PREFIX_FOR_MCQ.matchEntire(trimmed)?.groupValues?.getOrNull(1)?.trim() ?: trimmed
+        val standalone = STANDALONE_OPTION_LETTER.matchEntire(stripped)?.groupValues?.getOrNull(1)
+        if (standalone != null) {
+            val fallback = AnswerIntegrityValidator.auditMcq("$standalone)", options, allowMultipleCorrect)
+            if (fallback.status != AnswerIntegrityValidator.Status.INSUFFICIENT_DATA) {
+                return fallback
+            }
+        }
+        if (stripped != trimmed) {
+            val strippedAudit = AnswerIntegrityValidator.auditMcq(stripped, options, allowMultipleCorrect)
+            if (strippedAudit.status != AnswerIntegrityValidator.Status.INSUFFICIENT_DATA) {
+                return strippedAudit
+            }
+        }
+        return direct
+    }
 
     private fun normalizeDigits(input: String): String {
         val sb = StringBuilder(input.length)
@@ -1055,14 +1233,35 @@ object CrossStepConsistencyLayer {
         return sb.toString()
     }
 
-    private fun parseVerdictToken(token: String): Boolean? = when (token.lowercase(Locale.ROOT)) {
-        "true", "صح", "صحيح", "صواب" -> true
-        "false", "خطأ", "خاطئ" -> false
-        else -> null
-    }
-
     private fun isArabicText(text: String): Boolean =
         text.any { it in '\u0600'..'\u06FF' }
+
+    private fun formatExpectedFalseSummary(expectedFalse: List<Int>, arabicMode: Boolean): String =
+        if (expectedFalse.isEmpty()) {
+            if (arabicMode) "جميع العبارات صحيحة." else "All statements are True."
+        } else {
+            if (arabicMode) "خطأ: ${expectedFalse.joinToString("، ")}" else "False for ${expectedFalse.joinToString(", ")}."
+        }
+
+    internal fun isSingleStatementBooleanTrueFalse(
+        questionText: String,
+        steps: List<String>,
+        finalAnswer: String,
+    ): Boolean {
+        val trimmedFinal = normalizeDigits(finalAnswer.trim())
+        if (trimmedFinal.isBlank() || steps.isEmpty()) return false
+        if (!SINGLE_BOOLEAN_ANSWER_REGEX.matches(trimmedFinal)) return false
+
+        val numberedQuestionLines = questionText.lines()
+            .count { line -> LEADING_ITEM_NUMBER_REGEX.containsMatchIn(normalizeDigits(line)) }
+        if (numberedQuestionLines >= 2) return false
+
+        val numberedStepVerdicts = steps.count { raw ->
+            val norm = normalizeDigits(raw.trim())
+            LEADING_ITEM_NUMBER_REGEX.containsMatchIn(norm) && ARROW_OR_COLON_VERDICT_REGEX.containsMatchIn(norm)
+        }
+        return numberedStepVerdicts < 2
+    }
 
     fun detectTrueFalseDiscrepancies(
         steps: List<String>,
@@ -1070,91 +1269,24 @@ object CrossStepConsistencyLayer {
     ): TrueFalseAudit? {
         if (steps.size < 2 || finalAnswer.isBlank()) return null
 
-        val stepVerdicts = linkedMapOf<Int, Boolean>()
-        steps.forEachIndexed { idx, rawStep ->
-            val step = normalizeDigits(rawStep.trim())
-            val arrowMatch = ARROW_VERDICT_REGEX.find(step)
-            val sepMatch = if (arrowMatch == null) SEP_VERDICT_REGEX.find(step) else null
-            val leadMatch = if (arrowMatch == null && sepMatch == null) LEADING_VERDICT_REGEX.find(step) else null
-            val verdictToken = (arrowMatch ?: sepMatch ?: leadMatch)?.groupValues?.getOrNull(1) ?: return@forEachIndexed
-            val verdict = parseVerdictToken(verdictToken) ?: return@forEachIndexed
+        val audit = AnswerIntegrityValidator.auditTrueFalse(steps, finalAnswer)
+        if (audit.expectedTrueItems.isEmpty() && audit.expectedFalseItems.isEmpty()) return null
+        if (audit.unrecognizedFinalAnswer) return null
 
-            val explicitNum = LEADING_ITEM_NUMBER_REGEX.find(step)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            val itemNum = if (explicitNum != null && explicitNum in 1..200) explicitNum else idx + 1
-            stepVerdicts[itemNum] = verdict
-        }
-
-        if (stepVerdicts.size < 2) return null
-
-        val normalizedFinal = normalizeDigits(finalAnswer)
-            .replace('،', ',')
-            .replace('؛', ';')
-            .replace('–', '-')
-            .replace('—', '-')
-
-        val claimedFalse = linkedSetOf<Int>()
-        val claimedTrue = linkedSetOf<Int>()
-        var hasFalseClaim = false
-        var hasTrueClaim = false
-
-        FINAL_ANSWER_TF_CLAUSE_REGEX.findAll(normalizedFinal).forEach { match ->
-            val verdict = parseVerdictToken(match.groupValues[1]) ?: return@forEach
-            val numsSegment = match.groupValues[2]
-            val parsedNums = mutableListOf<Int>()
-            RANGE_OR_SINGLE_NUM_REGEX.findAll(numsSegment).forEach { nm ->
-                val start = nm.groupValues[1].toIntOrNull() ?: return@forEach
-                val end = nm.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }?.toIntOrNull()
-                if (end != null && end >= start && end - start <= 100) {
-                    for (n in start..end) {
-                        if (n > 0) parsedNums.add(n)
-                    }
-                } else if (start > 0) {
-                    parsedNums.add(start)
-                }
-            }
-            if (parsedNums.isNotEmpty()) {
-                if (verdict) {
-                    hasTrueClaim = true
-                    claimedTrue.addAll(parsedNums)
-                } else {
-                    hasFalseClaim = true
-                    claimedFalse.addAll(parsedNums)
-                }
-            }
-        }
-
-        if (!hasFalseClaim && !hasTrueClaim) return null
-
-        val contradictingTrueClaimedFalse = claimedFalse.filter { stepVerdicts[it] == true }.sorted()
-        val contradictingFalseClaimedTrue = claimedTrue.filter { stepVerdicts[it] == false }.sorted()
-        val expectedFalse = stepVerdicts.filterValues { !it }.keys.sorted()
-        val missingFalseItems = if (hasFalseClaim) expectedFalse.filter { it !in claimedFalse } else emptyList()
+        val expectedTrueSet = audit.expectedTrueItems.toSet()
+        val expectedFalseSet = audit.expectedFalseItems.toSet()
+        val claimedFalseSet = audit.claimedFalseItems.toSet()
+        val contradictingTrueClaimedFalse = audit.claimedFalseItems.filter { it in expectedTrueSet }.sorted()
+        val contradictingFalseClaimedTrue = audit.claimedTrueItems.filter { it in expectedFalseSet }.sorted()
+        val missingFalseItems = audit.expectedFalseItems.filter { it !in claimedFalseSet }.sorted()
 
         val arabicMode = isArabicText(finalAnswer) || steps.any { isArabicText(it) }
-        val expectedSummary = if (expectedFalse.isEmpty()) {
-            if (arabicMode) "جميع العبارات صحيحة." else "All statements are True."
-        } else {
-            if (arabicMode) "خطأ: ${expectedFalse.joinToString("، ")}" else "False for ${expectedFalse.joinToString(", ")}."
-        }
-
-        val isConsistent = contradictingTrueClaimedFalse.isEmpty() &&
-            contradictingFalseClaimedTrue.isEmpty() &&
-            missingFalseItems.isEmpty()
-
-        val details = mutableListOf<String>()
-        if (contradictingTrueClaimedFalse.isNotEmpty()) {
-            details.add("Step(s) ${contradictingTrueClaimedFalse.joinToString(", ")} marked True in derivation but listed as False in final answer.")
-        }
-        if (contradictingFalseClaimedTrue.isNotEmpty()) {
-            details.add("Step(s) ${contradictingFalseClaimedTrue.joinToString(", ")} marked False in derivation but listed as True in final answer.")
-        }
-        if (missingFalseItems.isNotEmpty()) {
-            details.add("False step(s) ${missingFalseItems.joinToString(", ")} omitted from final answer summary.")
-        }
+        val expectedSummary = formatExpectedFalseSummary(audit.expectedFalseItems, arabicMode)
+        val isConsistent = audit.status == AnswerIntegrityValidator.Status.CONSISTENT
         val summaryMessage = if (isConsistent) {
             "True/False final answer matches step-by-step verdicts."
         } else {
-            "True/False mismatch: ${details.joinToString(" ")} Expected: $expectedSummary"
+            "True/False mismatch: ${audit.issues.joinToString(" ")} Expected: $expectedSummary"
         }
 
         return TrueFalseAudit(

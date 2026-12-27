@@ -265,6 +265,7 @@ data class PresentationContext(
             QuestionDomain.CPU_SCHEDULING -> AcademicDomain.OPERATIONS_RESEARCH
             QuestionDomain.NETWORKING -> AcademicDomain.COMPUTER_NETWORKS
             QuestionDomain.MULTIPLE_CHOICE -> AcademicDomain.UNKNOWN_DOMAIN
+            QuestionDomain.TRUE_FALSE -> AcademicDomain.UNKNOWN_DOMAIN
             QuestionDomain.THEORY -> AcademicDomain.THEORETICAL
             QuestionDomain.GENERAL -> AcademicDomain.UNKNOWN_DOMAIN
         }

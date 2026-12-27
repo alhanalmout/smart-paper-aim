@@ -6,6 +6,8 @@ import com.example.data.PreferredLanguage
 import com.example.data.SolvedQuestion
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.QuestionDomain
+import com.example.ui.solution.SolutionBlock
+import com.example.verification.AnswerIntegrityValidator
 import com.example.verification.CrossStepConsistencyLayer
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -152,6 +154,7 @@ internal enum class SolverAttemptMode(val modelName: String) {
     PRIMARY_MATH_CORRECTION(PRIMARY_MODEL),
     PRIMARY_PROGRAMMING_CORRECTION(PRIMARY_MODEL),
     PRIMARY_VISUAL_CORRECTION(PRIMARY_MODEL),
+    PRIMARY_ANSWER_INTEGRITY_CORRECTION(PRIMARY_MODEL),
 }
 
 internal data class SolverStreamOutcome(
@@ -163,11 +166,49 @@ internal data class SolverStreamOutcome(
     val primaryFailureCategory: String? = null,
 )
 
+internal data class QuestionIntegrityAudit(
+    val trueFalseApplicable: Boolean = false,
+    val mcqExpected: Boolean = false,
+    val trueFalseAudit: AnswerIntegrityValidator.TrueFalseAudit? = null,
+    val mcqAudit: AnswerIntegrityValidator.McqAudit? = null,
+) {
+    val isTrueFalseInconsistent: Boolean
+        get() = trueFalseAudit?.status == AnswerIntegrityValidator.Status.INCONSISTENT
+
+    val isTrueFalseInsufficient: Boolean
+        get() = trueFalseApplicable && trueFalseAudit?.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA
+
+    val isMcqInconsistent: Boolean
+        get() = mcqAudit?.status == AnswerIntegrityValidator.Status.INCONSISTENT
+
+    val isMcqInsufficient: Boolean
+        get() = mcqAudit?.status == AnswerIntegrityValidator.Status.INSUFFICIENT_DATA ||
+            (mcqExpected && mcqAudit == null)
+
+    val requiresReview: Boolean
+        get() = isTrueFalseInconsistent || isTrueFalseInsufficient || isMcqInconsistent || isMcqInsufficient
+
+    fun summaryIssues(): List<String> = buildList {
+        if (isTrueFalseInconsistent || isTrueFalseInsufficient) {
+            trueFalseAudit?.issues?.let(::addAll)
+        }
+        if (isMcqInconsistent || isMcqInsufficient) {
+            val issues = mcqAudit?.issues.orEmpty()
+            if (issues.isNotEmpty()) {
+                addAll(issues)
+            } else if (mcqExpected && mcqAudit == null) {
+                add("Structured MCQ block is missing or incomplete after correction.")
+            }
+        }
+    }.distinct()
+}
+
 internal data class ParsedAndValidatedSolution(
     val result: PaperSolutionResult,
     val validations: List<MathValidationResult>,
     val programmingValidations: List<ProgrammingValidationResult> = emptyList(),
     val visualValidations: List<VisualUnderstandingResult> = emptyList(),
+    val integrityAudits: List<QuestionIntegrityAudit> = emptyList(),
 )
 
 internal sealed interface StopAction {
@@ -224,7 +265,7 @@ class GeminiPaperSolver internal constructor(
     internal val basicSolutionSchema: Schema = Schema.obj(
         properties = mapOf(
             "summaryTitle" to Schema.string(
-                description = "Short 3-7 word title describing the worksheet or main problem"
+                description = "Short 3-7 word topic title describing the worksheet subject/theme (never concatenate question numbers or labels such as Q1 Q2)"
             ),
             "subject" to Schema.enumeration(
                 values = listOf(
@@ -566,7 +607,7 @@ class GeminiPaperSolver internal constructor(
     internal val adaptiveSolutionSchema: Schema = Schema.obj(
         properties = mapOf(
             "summaryTitle" to Schema.string(
-                description = "Short 3-7 word title describing the worksheet or main problem"
+                description = "Short 3-7 word topic title describing the worksheet subject/theme (never concatenate question numbers or labels such as Q1 Q2)"
             ),
             "subject" to Schema.enumeration(
                 values = listOf(
@@ -614,6 +655,7 @@ class GeminiPaperSolver internal constructor(
                                 "cpu_scheduling",
                                 "networking",
                                 "multiple_choice",
+                                "true_false",
                                 "theory",
                                 "general",
                             ),
@@ -704,6 +746,10 @@ class GeminiPaperSolver internal constructor(
               decoding never corrupts `\t`, `\f`, `\b`, `\n`, or `\r` sequences.
             - STRICT RULE: Never fabricate `gantt`, `chart`, `table`, or missing values. Support Arabic and
               English natively (keep LaTeX, code identifiers, and numeric units accurate).
+            - LANGUAGE & TITLE QUALITY: Write `summaryTitle` as a clean 3-7 word topic title summarizing the
+              worksheet theme — NEVER concatenate question numbers or sub-labels (such as `Q1 Q2` or `(a)(b)`).
+              Write all titles, explanations, steps, and option text in clear, grammatical, complete English or
+              Arabic sentences.
             - If the image is too blurry, cropped, or contains no readable question, explain clearly what is
               unreadable or missing instead of guessing.
             """.trimIndent()
@@ -747,7 +793,8 @@ class GeminiPaperSolver internal constructor(
         SolverAttemptMode.PRIMARY_ADAPTIVE,
         SolverAttemptMode.PRIMARY_MATH_CORRECTION,
         SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION,
-        SolverAttemptMode.PRIMARY_VISUAL_CORRECTION -> primaryAdaptiveModel
+        SolverAttemptMode.PRIMARY_VISUAL_CORRECTION,
+        SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION -> primaryAdaptiveModel
         SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE -> fallbackAdaptiveModel
         SolverAttemptMode.PRIMARY_BASIC_SCHEMA -> primaryBasicModel
     }
@@ -1055,19 +1102,20 @@ class GeminiPaperSolver internal constructor(
         val invalidVisualPairs = initialOutcome.result.questions.zip(initialOutcome.visualValidations)
             .filter { (_, v) -> v.status == VisualValidationStatus.REQUIRES_CORRECTION }
 
-        val invalidTrueFalsePairs = initialOutcome.result.questions.mapNotNull { q ->
-            val audit = CrossStepConsistencyLayer.detectTrueFalseDiscrepancies(q.steps, q.finalAnswer)
-            if (audit != null && !audit.isConsistent) q to audit else null
-        }
+        val invalidIntegrityPairs = initialOutcome.result.questions.zip(initialOutcome.integrityAudits)
+            .filter { (_, audit) -> audit.requiresReview }
 
-        if (invalidMathPairs.isEmpty() && invalidProgrammingPairs.isEmpty() && invalidVisualPairs.isEmpty() && invalidTrueFalsePairs.isEmpty()) {
+        if (invalidMathPairs.isEmpty() && invalidProgrammingPairs.isEmpty() &&
+            invalidVisualPairs.isEmpty() && invalidIntegrityPairs.isEmpty()
+        ) {
             return applyValidationAnnotations(initialOutcome)
         }
 
         val correctionMode = when {
             invalidMathPairs.isNotEmpty() -> SolverAttemptMode.PRIMARY_MATH_CORRECTION
             invalidProgrammingPairs.isNotEmpty() -> SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION
-            else -> SolverAttemptMode.PRIMARY_VISUAL_CORRECTION
+            invalidVisualPairs.isNotEmpty() -> SolverAttemptMode.PRIMARY_VISUAL_CORRECTION
+            else -> SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION
         }
 
         val instructionText = buildString {
@@ -1095,13 +1143,13 @@ class GeminiPaperSolver internal constructor(
                 appendLine(visualDetails)
                 appendLine("Preserve EVERY extracted table row, column, empty cell, and [UNREADABLE] cell in structured `table` blocks in exact original order, and report any cropped/unreadable regions honestly without claiming complete extraction.")
             }
-            if (invalidTrueFalsePairs.isNotEmpty()) {
-                val tfDetails = invalidTrueFalsePairs.joinToString("\n") { (q, audit) ->
-                    "- ${q.number}: ${audit.summaryMessage}"
+            if (invalidIntegrityPairs.isNotEmpty()) {
+                val integrityDetails = invalidIntegrityPairs.joinToString("\n") { (q, audit) ->
+                    "- ${q.number}: ${audit.summaryIssues().joinToString(" ")}"
                 }
-                appendLine("Cross-step True/False verification found contradictions between your step verdicts and `finalAnswer`:")
-                appendLine(tfDetails)
-                appendLine("Re-check EVERY numbered True/False item factually and rebuild `finalAnswer` strictly from the exact step verdicts without omitting or contradicting any item.")
+                appendLine("Answer integrity verification found contradictions or missing consistency data between steps/structured options and `finalAnswer`:")
+                appendLine(integrityDetails)
+                appendLine("For multi-item True/False questions, preserve exact 1:1 numbered step verdicts (`1. ... -> True/False`) and rebuild `finalAnswer` strictly from those step verdicts without omitting any False item. For MCQ questions, verify the factually correct choice and ensure `finalAnswer` matches the single option marked `isCorrect: true` inside the `mcq` block.")
             }
             append("Provide the corrected JSON. $languageDirective")
         }
@@ -1117,6 +1165,7 @@ class GeminiPaperSolver internal constructor(
                     when (correctionMode) {
                         SolverAttemptMode.PRIMARY_MATH_CORRECTION -> "Verifying & correcting math constraints…"
                         SolverAttemptMode.PRIMARY_PROGRAMMING_CORRECTION -> "Verifying & completing programming solution…"
+                        SolverAttemptMode.PRIMARY_ANSWER_INTEGRITY_CORRECTION -> "Verifying & correcting answer consistency…"
                         else -> "Verifying visual & table extraction…"
                     }
                 )
@@ -1138,7 +1187,11 @@ class GeminiPaperSolver internal constructor(
                         usedModelFailover = initialOutcome.result.usedModelFailover,
                         primaryFailureCategory = initialOutcome.result.primaryFailureCategory,
                     )
-                    return applyValidationAnnotations(correctedOutcome)
+                    val reAuditedOutcome = reAuditAfterCorrection(
+                        initialOutcome = initialOutcome,
+                        correctedOutcome = correctedOutcome,
+                    )
+                    return applyValidationAnnotations(reAuditedOutcome)
                 }
             } catch (e: CancellationException) {
                 if (e !is TimeoutCancellationException) throw e
@@ -1586,8 +1639,10 @@ class GeminiPaperSolver internal constructor(
 
             val repairedJson = repairUnescapedLatexInJson(trimmed)
             val json = JSONObject(repairedJson)
-            val title = json.optString("summaryTitle", "Captured Paper")
+            val rawTitle = json.optString("summaryTitle", "Captured Paper")
                 .trim()
+                .ifBlank { "Captured Paper" }
+            val title = normalizeProseSafely(rawTitle)
                 .ifBlank { "Captured Paper" }
                 .take(120)
             val subject = json.optString("subject", "General Academic")
@@ -1608,6 +1663,7 @@ class GeminiPaperSolver internal constructor(
             val validations = mutableListOf<MathValidationResult>()
             val programmingValidations = mutableListOf<ProgrammingValidationResult>()
             val visualValidations = mutableListOf<VisualUnderstandingResult>()
+            val integrityAudits = mutableListOf<QuestionIntegrityAudit>()
             val questionArtifacts = mutableListOf<QuestionExtractionArtifacts>()
             val maxItems = minOf(questionsArray.length(), 30)
             for (i in 0 until maxItems) {
@@ -1617,7 +1673,9 @@ class GeminiPaperSolver internal constructor(
                     if (stepsArray != null) {
                         for (j in 0 until minOf(stepsArray.length(), 80)) {
                             val step = stepsArray.optString(j).trim()
-                            if (step.isNotEmpty() && step != "null") add(step)
+                            if (step.isNotEmpty() && step != "null") {
+                                add(normalizeProseSafely(step))
+                            }
                         }
                     }
                 }
@@ -1635,16 +1693,17 @@ class GeminiPaperSolver internal constructor(
                     blocksJson = sanitizedBlocksJson,
                     visualExtractionObj = visualExtractionObj,
                 )
+                val normalizedBlocksJson = normalizeProseInBlocksJson(blocksWithPromotedTables)
 
                 val solvedQuestion = SolvedQuestion(
                     number = obj.optString("questionNumber", "Q${i + 1}").trim()
                         .ifBlank { "Q${i + 1}" },
-                    questionText = obj.optString("questionText", "").trim(),
-                    finalAnswer = obj.optString("finalAnswer", "").trim(),
+                    questionText = normalizeProseSafely(obj.optString("questionText", "").trim()),
+                    finalAnswer = normalizeProseSafely(obj.optString("finalAnswer", "").trim()),
                     steps = steps,
-                    confidenceNote = obj.optString("confidenceNote", "").trim(),
+                    confidenceNote = normalizeProseSafely(obj.optString("confidenceNote", "").trim()),
                     questionType = normalizedQuestionType,
-                    blocksJson = blocksWithPromotedTables,
+                    blocksJson = normalizedBlocksJson,
                 )
                 val mathVerificationObj = obj.optJSONObject("mathVerification")
                 val validationResult = LinearProgrammingValidator.validateQuestion(
@@ -1669,10 +1728,12 @@ class GeminiPaperSolver internal constructor(
                     visualExtractionJson = visualExtractionObj,
                     imageQuality = imageQuality,
                 )
+                val integrityAudit = auditQuestionIntegrity(solvedQuestion)
                 questions.add(solvedQuestion)
                 validations.add(validationResult)
                 programmingValidations.add(programmingResult)
                 visualValidations.add(visualResult)
+                integrityAudits.add(integrityAudit)
                 questionArtifacts.add(
                     QuestionExtractionArtifacts(
                         mathValidation = validationResult,
@@ -1701,6 +1762,7 @@ class GeminiPaperSolver internal constructor(
                 validations = validations,
                 programmingValidations = programmingValidations,
                 visualValidations = visualValidations,
+                integrityAudits = integrityAudits,
             )
         }
 
@@ -1835,9 +1897,193 @@ class GeminiPaperSolver internal constructor(
                     }
                     else -> current
                 }
+
+                val integrityAudit = outcome.integrityAudits.getOrNull(index)
+                current = if (integrityAudit?.requiresReview == true) {
+                    val issueSummary = integrityAudit.summaryIssues()
+                        .joinToString(" ")
+                        .ifBlank { "True/False or MCQ answer consistency could not be verified." }
+                    val flaggedAnswer = when {
+                        current.finalAnswer.isBlank() -> "[Requires Review] Unresolved answer consistency issue"
+                        current.finalAnswer.contains("Requires Review", ignoreCase = true) -> current.finalAnswer
+                        else -> "[Requires Review] ${current.finalAnswer}"
+                    }
+                    val warningNote = "Answer integrity warning: $issueSummary"
+                    val updatedNote = listOf(warningNote, current.confidenceNote)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" | ")
+                    val updatedBlocksJson = prependWarningCalloutToBlocks(
+                        blocksJson = current.blocksJson,
+                        title = "Answer Integrity — Requires Review",
+                        message = issueSummary,
+                    )
+                    current.copy(
+                        finalAnswer = flaggedAnswer,
+                        confidenceNote = updatedNote,
+                        blocksJson = updatedBlocksJson,
+                    )
+                } else {
+                    current
+                }
                 current
             }
             return outcome.result.copy(questions = annotatedQuestions)
+        }
+
+        private val NON_PROSE_SPAN_REGEX = Regex(
+            """\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$(?:\\.|[^$\n])+?(?<!\\)\$|```[\s\S]*?```|`[^`\n]+`|\b(?:e\.g\.|i\.e\.)|\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\(\)|\b[A-Za-z_]\w*\.(?:java|kt|kts|py|cpp|cc|c|h|hpp|cs|js|ts|json|xml)\b"""
+        )
+
+        internal fun normalizeProseSafely(text: String): String {
+            if (text.isBlank()) return text
+            val protectedSpans = mutableListOf<String>()
+            val masked = NON_PROSE_SPAN_REGEX.replace(text) { match ->
+                val tokenIndex = protectedSpans.size
+                protectedSpans += match.value
+                "\uE000$tokenIndex\uE001"
+            }
+            var normalized = AnswerIntegrityValidator.normalizeProse(masked)
+            protectedSpans.forEachIndexed { idx, original ->
+                normalized = normalized.replace("\uE000$idx\uE001", original)
+            }
+            return normalized
+        }
+
+        internal fun normalizeProseInBlocksJson(blocksJson: String): String {
+            if (blocksJson.isBlank()) return blocksJson
+            return try {
+                val arr = JSONArray(blocksJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val type = obj.optString("type").trim().lowercase()
+                    when (type) {
+                        SolutionBlock.TYPE_HEADING -> normalizeJsonStringFields(obj, "title", "text")
+                        SolutionBlock.TYPE_PARAGRAPH -> normalizeJsonStringFields(obj, "title", "text")
+                        SolutionBlock.TYPE_LIST, "list_block", "ordered_list", "bullet_list" -> {
+                            normalizeJsonStringFields(obj, "title")
+                            val items = obj.optJSONArray("items")
+                            if (items != null) {
+                                for (k in 0 until items.length()) {
+                                    val entry = items.optString(k)
+                                    if (!items.isNull(k) && entry.isNotBlank()) {
+                                        items.put(k, normalizeProseSafely(entry))
+                                    }
+                                }
+                            }
+                        }
+                        SolutionBlock.TYPE_CALLOUT, "note", "tip", "warning", "key_result" ->
+                            normalizeJsonStringFields(obj, "title", "text", "content", "note")
+                        SolutionBlock.TYPE_MCQ, "multiple_choice" -> {
+                            normalizeJsonStringFields(obj, "question", "title", "explanation", "note", "content")
+                            val options = obj.optJSONArray("options")
+                            if (options != null) {
+                                for (k in 0 until options.length()) {
+                                    val optObj = options.optJSONObject(k) ?: continue
+                                    normalizeJsonStringFields(optObj, "text", "content", "value")
+                                }
+                            }
+                        }
+                        SolutionBlock.TYPE_SUBSTITUTION -> normalizeJsonStringFields(obj, "title", "note", "explanation")
+                        else -> Unit // Leave code, formula, table, gantt, chart, and fallback blocks untouched
+                    }
+                }
+                arr.toString()
+            } catch (_: Exception) {
+                blocksJson
+            }
+        }
+
+        private fun normalizeJsonStringFields(obj: JSONObject, vararg keys: String) {
+            for (key in keys) {
+                if (obj.has(key) && !obj.isNull(key)) {
+                    val raw = obj.optString(key)
+                    if (raw.isNotBlank()) {
+                        obj.put(key, normalizeProseSafely(raw))
+                    }
+                }
+            }
+        }
+
+        internal fun auditQuestionIntegrity(
+            question: SolvedQuestion,
+            forceTrueFalseApplicable: Boolean = false,
+            forceMcqExpected: Boolean = false,
+        ): QuestionIntegrityAudit {
+            val tfAudit = AnswerIntegrityValidator.auditTrueFalse(question.steps, question.finalAnswer)
+            val isRecognizedTf = QuestionDomain.fromRaw(question.questionType) == QuestionDomain.TRUE_FALSE ||
+                ProgrammingSolutionValidator.isTrueFalseQuestion(
+                    questionText = question.questionText,
+                    finalAnswer = question.finalAnswer,
+                    questionType = question.questionType,
+                )
+            val isSingleStatementTf = CrossStepConsistencyLayer.isSingleStatementBooleanTrueFalse(
+                questionText = question.questionText,
+                steps = question.steps,
+                finalAnswer = question.finalAnswer,
+            )
+            val trueFalseApplicable = forceTrueFalseApplicable ||
+                tfAudit.status == AnswerIntegrityValidator.Status.INCONSISTENT ||
+                (isRecognizedTf && !isSingleStatementTf)
+
+            val parsedMcqBlocks = if (question.blocksJson.isNotBlank()) {
+                AdaptiveSolutionParser.parse(
+                    blocksJson = question.blocksJson,
+                    steps = question.steps,
+                    finalAnswer = question.finalAnswer,
+                    questionText = question.questionText,
+                    questionType = question.questionType,
+                ).blocks.filterIsInstance<SolutionBlock.Mcq>()
+            } else {
+                emptyList()
+            }
+
+            val mcqAudit = when {
+                parsedMcqBlocks.size == 1 -> {
+                    val options = parsedMcqBlocks.single().options.map { opt ->
+                        AnswerIntegrityValidator.McqOption(
+                            label = opt.label,
+                            text = opt.text,
+                            isCorrect = opt.isCorrect,
+                        )
+                    }
+                    CrossStepConsistencyLayer.auditMcqNormalized(question.finalAnswer, options)
+                }
+                forceMcqExpected -> AnswerIntegrityValidator.McqAudit(
+                    status = AnswerIntegrityValidator.Status.INSUFFICIENT_DATA,
+                    issues = listOf("Structured MCQ block is missing or incomplete after correction."),
+                )
+                else -> null
+            }
+
+            return QuestionIntegrityAudit(
+                trueFalseApplicable = trueFalseApplicable,
+                mcqExpected = forceMcqExpected || parsedMcqBlocks.size == 1,
+                trueFalseAudit = tfAudit,
+                mcqAudit = mcqAudit,
+            )
+        }
+
+        internal fun reAuditAfterCorrection(
+            initialOutcome: ParsedAndValidatedSolution,
+            correctedOutcome: ParsedAndValidatedSolution,
+        ): ParsedAndValidatedSolution {
+            val initialByNumber = initialOutcome.result.questions
+                .zip(initialOutcome.integrityAudits)
+                .associate { (q, audit) -> q.number.trim().lowercase() to audit }
+            val reAudited = correctedOutcome.result.questions.mapIndexed { index, q ->
+                val priorAudit = initialByNumber[q.number.trim().lowercase()]
+                    ?: if (correctedOutcome.result.questions.size == initialOutcome.integrityAudits.size) {
+                        initialOutcome.integrityAudits.getOrNull(index)
+                    } else {
+                        null
+                    }
+                auditQuestionIntegrity(
+                    question = q,
+                    forceTrueFalseApplicable = priorAudit?.trueFalseApplicable == true,
+                    forceMcqExpected = priorAudit?.mcqExpected == true,
+                )
+            }
+            return correctedOutcome.copy(integrityAudits = reAudited)
         }
 
         internal const val COMPACT_SCHEMA_FALLBACK_NOTE =
