@@ -1042,7 +1042,15 @@ class GeminiPaperSolver internal constructor(
             .filter { (_, v) -> v.status == MathValidationStatus.INVALID }
 
         val invalidProgrammingPairs = initialOutcome.result.questions.zip(initialOutcome.programmingValidations)
-            .filter { (_, v) -> v.status == ProgrammingValidationStatus.INVALID }
+            .filter { (q, v) ->
+                v.status == ProgrammingValidationStatus.INVALID &&
+                    v.taskKind in setOf(
+                        ProgrammingTaskKind.CODE_IMPLEMENTATION,
+                        ProgrammingTaskKind.DEBUG_FIX,
+                        ProgrammingTaskKind.OUTPUT_TRACE,
+                    ) &&
+                    ProgrammingSolutionValidator.shouldAnnotateAsProgramming(q)
+            }
 
         val invalidVisualPairs = initialOutcome.result.questions.zip(initialOutcome.visualValidations)
             .filter { (_, v) -> v.status == VisualValidationStatus.REQUIRES_CORRECTION }
@@ -1644,11 +1652,18 @@ class GeminiPaperSolver internal constructor(
                     mathVerificationJson = mathVerificationObj,
                 )
                 val programmingVerificationObj = obj.optJSONObject("programmingVerification")
-                val programmingResult = ProgrammingSolutionValidator.validateQuestion(
-                    question = solvedQuestion,
-                    programmingVerificationJson = programmingVerificationObj,
-                    codeExecutionSandbox = codeExecutionSandbox,
-                )
+                val programmingResult = if (ProgrammingSolutionValidator.isExplicitNonProgrammingType(questionTypeRaw)) {
+                    ProgrammingValidationResult(
+                        status = ProgrammingValidationStatus.NOT_APPLICABLE,
+                        taskKind = ProgrammingTaskKind.OTHER,
+                    )
+                } else {
+                    ProgrammingSolutionValidator.validateQuestion(
+                        question = solvedQuestion,
+                        programmingVerificationJson = programmingVerificationObj,
+                        codeExecutionSandbox = codeExecutionSandbox,
+                    )
+                }
                 val visualResult = VisualUnderstandingValidator.validateQuestion(
                     question = solvedQuestion,
                     visualExtractionJson = visualExtractionObj,
@@ -1738,41 +1753,51 @@ class GeminiPaperSolver internal constructor(
                 }
 
                 val progValidation = outcome.programmingValidations.getOrNull(index)
-                current = when (progValidation?.status) {
-                    ProgrammingValidationStatus.INVALID -> {
-                        val flaggedAnswer = when {
-                            current.finalAnswer.isBlank() -> "Incomplete / Unverified Code Solution"
-                            current.finalAnswer.startsWith("[Incomplete Code]", ignoreCase = true) -> current.finalAnswer
-                            else -> "[Incomplete Code] ${current.finalAnswer}"
-                        }
-                        val warningMsg = "Code verification warning: ${progValidation.summaryMessage}"
-                        val updatedNote = listOf(warningMsg, current.confidenceNote)
-                            .filter { it.isNotBlank() }
-                            .joinToString(" | ")
-                        val updatedBlocksJson = prependWarningCalloutToBlocks(
-                            blocksJson = current.blocksJson,
-                            title = "Code Verification Warning",
-                            message = progValidation.summaryMessage,
-                        )
-                        current.copy(
-                            finalAnswer = flaggedAnswer,
-                            confidenceNote = updatedNote,
-                            blocksJson = updatedBlocksJson,
-                        )
-                    }
-                    ProgrammingValidationStatus.VERIFIED_STRUCTURE -> {
-                        val needsExecutionNote = progValidation.codeBlocksFound > 0 &&
-                            progValidation.executionResult.status == ExecutionCheckStatus.NOT_RUN_NO_SANDBOX &&
-                            current.confidenceNote.isBlank()
-                        if (needsExecutionNote) {
-                            current.copy(
-                                confidenceNote = "Code structure verified; not compiled or executed on device."
+                val allowProgrammingAnnotation = ProgrammingSolutionValidator.shouldAnnotateAsProgramming(q) &&
+                    progValidation?.taskKind in setOf(
+                        ProgrammingTaskKind.CODE_IMPLEMENTATION,
+                        ProgrammingTaskKind.DEBUG_FIX,
+                        ProgrammingTaskKind.OUTPUT_TRACE,
+                    )
+                current = if (!allowProgrammingAnnotation) {
+                    current
+                } else {
+                    when (progValidation?.status) {
+                        ProgrammingValidationStatus.INVALID -> {
+                            val flaggedAnswer = when {
+                                current.finalAnswer.isBlank() -> "Incomplete / Unverified Code Solution"
+                                current.finalAnswer.startsWith("[Incomplete Code]", ignoreCase = true) -> current.finalAnswer
+                                else -> "[Incomplete Code] ${current.finalAnswer}"
+                            }
+                            val warningMsg = "Code verification warning: ${progValidation.summaryMessage}"
+                            val updatedNote = listOf(warningMsg, current.confidenceNote)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" | ")
+                            val updatedBlocksJson = prependWarningCalloutToBlocks(
+                                blocksJson = current.blocksJson,
+                                title = "Code Verification Warning",
+                                message = progValidation.summaryMessage,
                             )
-                        } else {
-                            current
+                            current.copy(
+                                finalAnswer = flaggedAnswer,
+                                confidenceNote = updatedNote,
+                                blocksJson = updatedBlocksJson,
+                            )
                         }
+                        ProgrammingValidationStatus.VERIFIED_STRUCTURE -> {
+                            val needsExecutionNote = progValidation.codeBlocksFound > 0 &&
+                                progValidation.executionResult.status == ExecutionCheckStatus.NOT_RUN_NO_SANDBOX &&
+                                current.confidenceNote.isBlank()
+                            if (needsExecutionNote) {
+                                current.copy(
+                                    confidenceNote = "Code structure verified; not compiled or executed on device."
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                        else -> current
                     }
-                    else -> current
                 }
 
                 val visualValidation = outcome.visualValidations.getOrNull(index)

@@ -84,23 +84,67 @@ class ProgrammingVerifierAdapter : DomainVerifier {
         AcademicDomain.DATA_STRUCTURES_ALGORITHMS,
     )
 
-    override fun isApplicable(context: VerificationContext): Boolean =
-        context.understanding.primaryDomain in supportedDomains ||
-            context.understanding.secondaryDomains.any { it in supportedDomains } ||
-            context.understanding.taskIntent in setOf(
-                TaskIntent.PROGRAMMING_IMPLEMENTATION,
-                TaskIntent.PROGRAMMING_DEBUGGING,
-                TaskIntent.OUTPUT_TRACING,
-            ) ||
-            context.programmingVerificationJson != null
+    private fun buildCandidateQuestion(context: VerificationContext): com.example.data.SolvedQuestion {
+        val effectiveType = context.solution.sourceQuestion?.questionType?.ifBlank {
+            context.problemInput.questionTypeHint
+        } ?: context.problemInput.questionTypeHint
+        val base = context.solution.toSolvedQuestion(
+            number = context.problemInput.questionNumber,
+            questionType = effectiveType,
+        )
+        return if (base.questionType.isBlank() && effectiveType.isNotBlank()) {
+            base.copy(questionType = effectiveType)
+        } else {
+            base
+        }
+    }
+
+    override fun isApplicable(context: VerificationContext): Boolean {
+        val candidateQuestion = buildCandidateQuestion(context)
+        if (ProgrammingSolutionValidator.isExplicitNonProgrammingContext(
+                question = candidateQuestion,
+                subjectHint = context.problemInput.subjectHint,
+                questionTypeHint = context.problemInput.questionTypeHint,
+            )
+        ) {
+            return false
+        }
+
+        val parsedBlocks = candidateQuestion.blocksJson.takeIf { it.isNotBlank() }?.let {
+            com.example.ui.solution.AdaptiveSolutionParser.parse(
+                blocksJson = it,
+                steps = candidateQuestion.steps,
+                finalAnswer = candidateQuestion.finalAnswer,
+                questionText = candidateQuestion.questionText,
+                questionType = candidateQuestion.questionType,
+            ).blocks
+        }.orEmpty()
+
+        val extraCodeBlocks = (context.problemInput.codeSnippets + context.solution.codeSnippets)
+            .filter { it.isNotBlank() }
+            .map { com.example.ui.solution.SolutionBlock.Code(code = it, language = "text") }
+        val hasGenuineTask = ProgrammingSolutionValidator.hasGenuineProgrammingTask(
+            question = candidateQuestion,
+            blocks = parsedBlocks + extraCodeBlocks,
+        )
+
+        return hasGenuineTask
+    }
 
     override fun verify(context: VerificationContext): DomainVerifierResult {
-        val question = context.solution.toSolvedQuestion(context.problemInput.questionNumber, "programming")
-        val res = ProgrammingSolutionValidator.validateQuestion(
-            question = question,
-            programmingVerificationJson = context.programmingVerificationJson,
-            codeExecutionSandbox = NoOpCodeExecutionSandbox,
-        )
+        val question = buildCandidateQuestion(context)
+        val res = if (!isApplicable(context)) {
+            com.example.ai.ProgrammingValidationResult(
+                status = ProgrammingValidationStatus.NOT_APPLICABLE,
+                taskKind = com.example.ai.ProgrammingTaskKind.OTHER,
+            )
+        } else {
+            ProgrammingSolutionValidator.validateQuestion(
+                question = question,
+                programmingVerificationJson = context.programmingVerificationJson,
+                codeExecutionSandbox = NoOpCodeExecutionSandbox,
+            )
+        }
         val status = when (res.status) {
             ProgrammingValidationStatus.NOT_APPLICABLE -> ConsolidatedVerificationStatus.NOT_APPLICABLE
             ProgrammingValidationStatus.VERIFIED_STRUCTURE -> ConsolidatedVerificationStatus.PARTIALLY_VERIFIED

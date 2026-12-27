@@ -6,19 +6,39 @@ import com.example.ai.CodeExecutionSandbox
 import com.example.ai.CodeStructuralInspection
 import com.example.ai.ExecutionCheckStatus
 import com.example.ai.GeminiPaperSolver
+import com.example.ai.PaperSolutionResult
+import com.example.ai.ParsedAndValidatedSolution
 import com.example.ai.ProgrammingAnalyzerRegistry
 import com.example.ai.ProgrammingLanguage
 import com.example.ai.ProgrammingLanguageAnalyzer
 import com.example.ai.ProgrammingSolutionValidator
 import com.example.ai.ProgrammingTaskKind
+import com.example.ai.ProgrammingValidationResult
 import com.example.ai.ProgrammingValidationStatus
 import com.example.ai.SolverAttemptMode
 import com.example.ai.SolverStreamOutcome
 import com.example.data.PreferredLanguage
 import com.example.data.SolvedQuestion
+import com.example.orchestrator.AcademicDomain
+import com.example.orchestrator.CapabilityIds
+import com.example.orchestrator.ConsolidatedVerificationStatus
+import com.example.orchestrator.ExpectedAnswerFormat
+import com.example.orchestrator.ProblemAnalysis
+import com.example.orchestrator.ProblemComplexity
+import com.example.orchestrator.ProblemInput
+import com.example.orchestrator.ProblemUnderstanding
+import com.example.orchestrator.ProblemUnderstandingEngine
+import com.example.orchestrator.ProgrammingAnalysisCapability
+import com.example.orchestrator.TaskIntent
+import com.example.orchestrator.VerificationLevel
 import com.example.ui.solution.AdaptiveSolutionParser
 import com.example.ui.solution.SolutionBlock
+import com.example.verification.CandidateSolution
+import com.example.verification.ProgrammingVerifierAdapter
+import com.example.verification.VerificationContext
+import com.example.verification.VerificationCoordinator
 import com.google.firebase.ai.type.FinishReason
+import org.junit.Assert.assertNull
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -777,5 +797,825 @@ class ProgrammingSolutionValidatorTest {
             ProgrammingValidationStatus.NOT_APPLICABLE,
             ProgrammingSolutionValidator.validateQuestion(physicsQuestion).status,
         )
+    }
+
+    // --- P0 Regression Scenarios 1-9 ---
+
+    @Test
+    fun p0_scenario1_trueFalseWithProgrammingKeywords_neverTreatedAsProgrammingTask() {
+        val tfWithKeywords = SolvedQuestion(
+            number = "Q1A",
+            questionText = "True or False: In Java, a compiler checks class output before execution.",
+            finalAnswer = "False",
+            steps = listOf("The statement is False because runtime behavior and logic output are not fully verified by compilation alone."),
+            questionType = "general",
+        )
+        assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(tfWithKeywords))
+        val result = ProgrammingSolutionValidator.validateQuestion(tfWithKeywords)
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, result.status)
+        assertEquals(ProgrammingTaskKind.OTHER, result.taskKind)
+        assertTrue(result.issues.isEmpty())
+    }
+
+    @Test
+    fun p0_scenario2_multipleChoiceQuestion_receivesNoProgrammingValidationAnnotations() {
+        val mcqQuestion = SolvedQuestion(
+            number = "Q1B",
+            questionText = "Choose the correct answer: Which Java tool translates source code into bytecode output for a class?\nA) compiler\nB) linker\nC) loader\nD) debugger",
+            finalAnswer = "A",
+            steps = listOf("Option A is correct because javac is the Java compiler."),
+            questionType = "multiple_choice",
+        )
+        assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(mcqQuestion))
+        val valResult = ProgrammingSolutionValidator.validateQuestion(mcqQuestion)
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, valResult.status)
+
+        val rawJson = """
+            {
+              "summaryTitle": "MCQ Quiz",
+              "subject": "Computer Science",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q1B",
+                  "questionText": "Multiple Choice: What is the output of a Java compiler for a class file?\nA) Bytecode\nB) HTML\nC) SQL",
+                  "finalAnswer": "A",
+                  "steps": ["A compiler emits JVM bytecode."],
+                  "confidenceNote": "",
+                  "questionType": "multiple_choice",
+                  "programmingVerification": {
+                    "taskKind": "code_implementation",
+                    "targetLanguage": "java"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = GeminiPaperSolver.parseAndValidateSolutionJson(rawJson, "gemini-4-hydrogen")
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, parsed.programmingValidations.single().status)
+        val annotated = GeminiPaperSolver.applyValidationAnnotations(parsed)
+        val finalQ = annotated.questions.single()
+        assertFalse(finalQ.finalAnswer.contains("[Incomplete Code]"))
+        assertFalse(finalQ.confidenceNote.contains("Code verification warning", ignoreCase = true))
+    }
+
+    @Test
+    fun p0_scenario3_theoryAndGeneralQuestions_neverRequireCodeBlocks() {
+        val theoryQuestion = SolvedQuestion(
+            number = "Q2",
+            questionText = "Compare RAM and ROM in computer architecture and explain why Java programs execute in RAM.",
+            finalAnswer = "RAM is volatile read/write memory used during execution; ROM is non-volatile firmware storage.",
+            steps = listOf("RAM holds runtime data and instructions.", "ROM stores permanent boot instructions."),
+            questionType = "theory",
+        )
+        val generalQuestion = SolvedQuestion(
+            number = "Q3",
+            questionText = "What is the role of a compiler and linker in transforming a class file into executable output?",
+            finalAnswer = "A compiler translates source code into object/bytecode and a linker resolves external symbols.",
+            steps = listOf("Compilation checks syntax and generates object code.", "Linking resolves external references."),
+            questionType = "general",
+        )
+
+        val theoryRes = ProgrammingSolutionValidator.validateQuestion(theoryQuestion)
+        val generalRes = ProgrammingSolutionValidator.validateQuestion(generalQuestion)
+
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, theoryRes.status)
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, generalRes.status)
+        assertTrue(theoryRes.issues.isEmpty())
+        assertTrue(generalRes.issues.isEmpty())
+    }
+
+    @Test
+    fun p0_scenario4_emptyOrUnknownQuestionTypeWithBooleanFinalAnswer_notClassifiedAsCodeImplementation() {
+        val emptyTypeBoolean = SolvedQuestion(
+            number = "Q4",
+            questionText = "In Java, a compiler automatically fixes logical class output errors.",
+            finalAnswer = "False",
+            steps = listOf("Compilers catch syntax/type errors, not logical bugs."),
+            questionType = "",
+        )
+        val unknownTypeBoolean = emptyTypeBoolean.copy(questionType = "unrecognized_custom_type")
+
+        assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(emptyTypeBoolean))
+        assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(unknownTypeBoolean))
+        assertEquals(ProgrammingTaskKind.OTHER, ProgrammingSolutionValidator.classifyTask(emptyTypeBoolean))
+        assertEquals(ProgrammingTaskKind.OTHER, ProgrammingSolutionValidator.classifyTask(unknownTypeBoolean))
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, ProgrammingSolutionValidator.validateQuestion(emptyTypeBoolean).status)
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, ProgrammingSolutionValidator.validateQuestion(unknownTypeBoolean).status)
+    }
+
+    @Test
+    fun p0_scenario5_legacyProgrammingVerificationJson_cannotOverrideExplicitNonProgrammingType() {
+        val legacyCodeMeta = JSONObject().apply {
+            put("taskKind", "code_implementation")
+            put("targetLanguage", "java")
+            put("requiredClasses", JSONArray(listOf("Solution")))
+            put("requiresMainMethod", true)
+        }
+        val explicitNonProgrammingQuestions = listOf(
+            SolvedQuestion("Q5a", "A) First choice\nB) Second choice", "A", questionType = "multiple_choice"),
+            SolvedQuestion("Q5b", "Explain compiler stages.", "Lexing, parsing, codegen.", questionType = "theory"),
+            SolvedQuestion("Q5c", "Statement about Java class output.", "False", questionType = "true_false"),
+            SolvedQuestion("Q5d", "Solve x + 2 = 5.", "x = 3", questionType = "mathematics"),
+            SolvedQuestion("Q5e", "Explain TCP vs UDP.", "TCP is reliable.", questionType = "networking"),
+        )
+
+        explicitNonProgrammingQuestions.forEach { q ->
+            assertFalse("Must ignore legacy programmingVerificationJson for ${q.questionType}", ProgrammingSolutionValidator.isProgrammingQuestion(q, legacyCodeMeta))
+            assertEquals(ProgrammingTaskKind.OTHER, ProgrammingSolutionValidator.classifyTask(q, legacyCodeMeta))
+            assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, ProgrammingSolutionValidator.validateQuestion(q, legacyCodeMeta).status)
+        }
+    }
+
+    @Test
+    fun p0_scenario6_genuineCppJavaPythonImplementations_stillDetectedAndValidated() {
+        val cppImpl = SolvedQuestion(
+            number = "Q6_CPP",
+            questionText = "Write a C++ class Counter with increment() and int main().",
+            finalAnswer = "Counter implemented.",
+            questionType = "general",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "cpp")
+                put("code", "class Counter { int c = 0; public: void increment() { c++; } }; int main() { Counter x; x.increment(); return 0; }")
+            }).toString(),
+        )
+        val javaImpl = SolvedQuestion(
+            number = "Q6_JAVA",
+            questionText = "Write a Java class Greeter with a main method.",
+            finalAnswer = "Greeter implemented.",
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "java")
+                put("code", """public class Greeter { public static void main(String[] args) { System.out.println("Hi"); } }""")
+            }).toString(),
+        )
+        val pyImpl = SolvedQuestion(
+            number = "Q6_PY",
+            questionText = "Write a Python function square(n) that prints n*n.",
+            finalAnswer = "square implemented.",
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "python")
+                put("code", "def square(n):\n    print(n * n)\nsquare(3)")
+            }).toString(),
+        )
+
+        val cppRes = ProgrammingSolutionValidator.validateQuestion(cppImpl)
+        val javaRes = ProgrammingSolutionValidator.validateQuestion(javaImpl)
+        val pyRes = ProgrammingSolutionValidator.validateQuestion(pyImpl)
+
+        assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, cppRes.status)
+        assertEquals(ProgrammingLanguage.CPP, cppRes.detectedLanguage)
+        assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, javaRes.status)
+        assertEquals(ProgrammingLanguage.JAVA, javaRes.detectedLanguage)
+        assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, pyRes.status)
+        assertEquals(ProgrammingLanguage.PYTHON, pyRes.detectedLanguage)
+    }
+
+    @Test
+    fun p0_scenario7_genuineImplementationAndDebuggingTasks_stillReceiveProgrammingValidation() {
+        val proseOnlyImpl = SolvedQuestion(
+            number = "Q7a",
+            questionText = "Write a complete Java class Student with a constructor and main method.",
+            finalAnswer = "Create a class Student with fields and main.",
+            steps = listOf("You can write a Student class in Java."),
+            questionType = "",
+        )
+        val implRes = ProgrammingSolutionValidator.validateQuestion(proseOnlyImpl)
+        assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, implRes.taskKind)
+        assertEquals(ProgrammingValidationStatus.INVALID, implRes.status)
+
+        val proseOnlyDebug = SolvedQuestion(
+            number = "Q7b",
+            questionText = "Find and fix the bug in this C++ loop so it prints 1 to 10.",
+            finalAnswer = "Change i < 10 to i <= 10.",
+            steps = listOf("The loop terminates early."),
+            questionType = "",
+        )
+        val debugRes = ProgrammingSolutionValidator.validateQuestion(proseOnlyDebug)
+        assertEquals(ProgrammingTaskKind.DEBUG_FIX, debugRes.taskKind)
+        assertEquals(ProgrammingValidationStatus.INVALID, debugRes.status)
+    }
+
+    @Test
+    fun p0_scenario8_programmingVerifierAdapter_neverActivatesForNonProgrammingEvenWhenUnderstandingSuggestsProgramming() {
+        val adapter = ProgrammingVerifierAdapter()
+        val legacyProgJson = JSONObject("""{"taskKind":"code_implementation","targetLanguage":"java"}""")
+
+        val nonProgCases = listOf(
+            SolvedQuestion(
+                number = "Q1A",
+                questionText = "True or False: In Java, a compiler checks class output.",
+                finalAnswer = "False",
+                questionType = "general",
+            ),
+            SolvedQuestion(
+                number = "Q1B",
+                questionText = "Choose the correct answer: What produces class output?\nA) Java compiler\nB) OS scheduler",
+                finalAnswer = "A",
+                questionType = "multiple_choice",
+            ),
+            SolvedQuestion(
+                number = "Q2",
+                questionText = "Compare RAM and ROM.",
+                finalAnswer = "RAM is volatile; ROM is non-volatile.",
+                questionType = "theory",
+            ),
+            SolvedQuestion(
+                number = "Q3",
+                questionText = "A compiler translates class definitions before output.",
+                finalAnswer = "False",
+                questionType = "",
+            ),
+        )
+
+        nonProgCases.forEach { sq ->
+            val input = ProblemInput(
+                questionNumber = sq.number,
+                problemText = sq.questionText,
+                questionTypeHint = sq.questionType,
+                sourceQuestion = sq,
+            )
+            val forcedProgUnderstanding = ProblemUnderstanding(
+                originalStatement = sq.questionText,
+                questionNumber = sq.number,
+                primaryDomain = AcademicDomain.JAVA,
+                secondaryDomains = listOf(AcademicDomain.CPP, AcademicDomain.PYTHON),
+                taskIntent = TaskIntent.PROGRAMMING_IMPLEMENTATION,
+                expectedAnswerFormat = ExpectedAnswerFormat.SOURCE_CODE,
+                requiredVerificationLevel = VerificationLevel.PROGRAMMING_STRUCTURAL_AND_TRACE_CHECK,
+                sourceQuestion = sq,
+                programmingVerificationRawJson = legacyProgJson.toString(),
+            )
+            val ctx = VerificationContext(
+                problemInput = input,
+                understanding = forcedProgUnderstanding,
+                solution = CandidateSolution(
+                    questionText = sq.questionText,
+                    steps = sq.steps,
+                    finalAnswer = sq.finalAnswer,
+                    sourceQuestion = sq,
+                ),
+                programmingVerificationJson = legacyProgJson,
+            )
+
+            assertFalse("Adapter must NOT activate for ${sq.number}", adapter.isApplicable(ctx))
+            assertEquals(ConsolidatedVerificationStatus.NOT_APPLICABLE, adapter.verify(ctx).status)
+
+            // Also verify through real ProblemUnderstandingEngine + VerificationCoordinator
+            val realCtx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(
+                    questionText = sq.questionText,
+                    steps = sq.steps,
+                    finalAnswer = sq.finalAnswer,
+                    sourceQuestion = sq,
+                ),
+                programmingVerificationJson = legacyProgJson,
+            )
+            assertFalse("Adapter must NOT activate via coordinator context for ${sq.number}", adapter.isApplicable(realCtx))
+        }
+    }
+
+    @Test
+    fun p0_scenario9_applyValidationAnnotations_neverAddsIncompleteCodeToNonProgrammingAnswers() {
+        val nonProgrammingQuestions = listOf(
+            SolvedQuestion("Q1A", "True or False: Java compiler verifies class output.", "1. True, 2. False", questionType = "general"),
+            SolvedQuestion("Q1B", "Which option outputs class files?\nA) javac\nB) grep", "A", questionType = "multiple_choice"),
+            SolvedQuestion("Q2", "Compare RAM and ROM.", "RAM is volatile while ROM is non-volatile.", questionType = "theory"),
+            SolvedQuestion("Q4", "Compiler checks output at runtime.", "False", questionType = ""),
+        )
+        val craftedOutcome = ParsedAndValidatedSolution(
+            result = PaperSolutionResult(
+                title = "Mixed Exam",
+                subject = "Computer Science",
+                detectedLanguage = PreferredLanguage.ENGLISH,
+                questions = nonProgrammingQuestions,
+                modelUsed = "gemini-4-hydrogen",
+            ),
+            validations = nonProgrammingQuestions.map {
+                com.example.ai.MathValidationResult(
+                    status = com.example.ai.MathValidationStatus.NOT_APPLICABLE,
+                    kind = com.example.ai.LpProblemKind.OTHER,
+                )
+            },
+            programmingValidations = nonProgrammingQuestions.map {
+                ProgrammingValidationResult(
+                    status = ProgrammingValidationStatus.INVALID,
+                    taskKind = ProgrammingTaskKind.CODE_IMPLEMENTATION,
+                    issues = listOf("Question asks for complete runnable code, but the response gave prose description without a source code block."),
+                    summaryMessage = "Question asks for complete runnable code, but the response gave prose description without a source code block.",
+                )
+            },
+            visualValidations = nonProgrammingQuestions.map {
+                com.example.ai.VisualUnderstandingResult(
+                    status = com.example.ai.VisualValidationStatus.VERIFIED,
+                    overallUncertainty = com.example.ai.VisualUncertaintyLevel.CLEAR,
+                )
+            },
+        )
+
+        val annotated = GeminiPaperSolver.applyValidationAnnotations(craftedOutcome)
+        annotated.questions.forEach { q ->
+            assertFalse("Non-programming ${q.number} must not contain [Incomplete Code]", q.finalAnswer.contains("[Incomplete Code]"))
+            assertFalse("Non-programming ${q.number} must not contain Code verification warning", q.confidenceNote.contains("Code verification warning", ignoreCase = true))
+        }
+    }
+
+    // --- P0 Hardening Regression Tests (1-10) ---
+
+    private fun dummyAnalysisFor(u: ProblemUnderstanding): ProblemAnalysis = ProblemAnalysis(
+        whatToSolve = u.originalStatement,
+        availableInformationSummary = "Unit test analysis",
+        missingInformation = emptyList(),
+        applicableRelationships = emptyList(),
+        canSolveDirectly = true,
+        needsDecomposition = false,
+        complexity = ProblemComplexity.DIRECT,
+        applicableMethods = emptyList(),
+        failureRisks = emptyList(),
+        verificationStrategySummary = "Unit test strategy",
+    )
+
+    @Test
+    fun p0Hardening_01_theoryQuestionWithExampleCodeBlock_neverRequiresCompleteImplementation() {
+        val exampleSnippet = "class Animal { void speak() {} }\nclass Dog extends Animal { void speak() { System.out.println(\"Woof\"); } }"
+        val blocksJson = JSONArray().put(JSONObject().apply {
+            put("type", "code")
+            put("language", "java")
+            put("title", "Illustrative Example")
+            put("code", exampleSnippet)
+        }).toString()
+
+        val theoryEn = SolvedQuestion(
+            number = "H1_EN",
+            questionText = "Explain inheritance in OOP and illustrate how method overriding works.",
+            finalAnswer = "Inheritance allows a subclass to reuse and override behavior from a superclass.",
+            steps = listOf("Define base class Animal.", "Subclass Dog overrides speak() as an illustrative example."),
+            questionType = "theory",
+            blocksJson = blocksJson,
+        )
+        val theoryAr = SolvedQuestion(
+            number = "H1_AR",
+            questionText = "اشرح مفهوم الوراثة (Inheritance) في جافا مع مثال توضيحي.",
+            finalAnswer = "الوراثة تسمح للفئة الفرعية بإعادة استخدام وتعديل دوال الفئة الأب.",
+            steps = listOf("الفئة Dog ترث من الفئة Animal في المثال التوضيحي."),
+            questionType = "general",
+            blocksJson = blocksJson,
+        )
+
+        listOf(theoryEn, theoryAr).forEach { q ->
+            assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(q))
+            assertFalse(ProgrammingSolutionValidator.shouldAnnotateAsProgramming(q))
+            val valRes = ProgrammingSolutionValidator.validateQuestion(q)
+            assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, valRes.status)
+            assertTrue(valRes.issues.isEmpty())
+
+            val input = ProblemInput(
+                questionNumber = q.number,
+                problemText = q.questionText,
+                questionTypeHint = q.questionType,
+                codeSnippets = listOf(exampleSnippet),
+                sourceQuestion = q,
+            )
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.CONCEPTUAL_EXPLANATION, understanding.taskIntent)
+            assertNull(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)))
+
+            val adapterCtx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, q.steps, q.finalAnswer, codeSnippets = listOf(exampleSnippet), sourceQuestion = q),
+            )
+            assertFalse(ProgrammingVerifierAdapter().isApplicable(adapterCtx))
+        }
+    }
+
+    @Test
+    fun p0Hardening_02_generalQuestionWithExplanatoryCodeBlock_neverReceivesIncompleteCode() {
+        val rawJson = """
+            {
+              "summaryTitle": "Memory Management Overview",
+              "subject": "Computer Systems",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q_GEN",
+                  "questionText": "Overview of pointer allocation in heap memory using the supporting snippet below.",
+                  "finalAnswer": "Heap allocations persist beyond the current stack frame until explicitly freed.",
+                  "steps": ["Heap allocation returns a pointer to dynamic memory.", "See the illustrative C++ snippet."],
+                  "confidenceNote": "",
+                  "questionType": "general",
+                  "programmingVerification": {
+                    "taskKind": "code_implementation",
+                    "targetLanguage": "cpp",
+                    "requiresMainMethod": true
+                  },
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "text": "Dynamic memory stays allocated on the heap until deleted."
+                    },
+                    {
+                      "type": "code",
+                      "language": "cpp",
+                      "title": "Supporting Snippet",
+                      "code": "int* p = new int(42);\n// ... illustrative snippet without main()"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiPaperSolver.parseAndValidateSolutionJson(rawJson, "gemini-4-hydrogen")
+        assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, parsed.programmingValidations.single().status)
+        val annotated = GeminiPaperSolver.applyValidationAnnotations(parsed)
+        val q = annotated.questions.single()
+        assertFalse(q.finalAnswer.contains("[Incomplete Code]"))
+        assertFalse(q.confidenceNote.contains("Code verification warning", ignoreCase = true))
+
+        val input = ProblemInput(
+            questionNumber = q.number,
+            problemText = q.questionText,
+            questionTypeHint = q.questionType,
+            sourceQuestion = parsed.result.questions.single(),
+        )
+        val understanding = ProblemUnderstandingEngine().understand(input)
+        assertEquals(TaskIntent.CONCEPTUAL_EXPLANATION, understanding.taskIntent)
+        assertNull(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)))
+        val ctx = VerificationCoordinator().buildContext(
+            problemInput = input,
+            solution = CandidateSolution(q.questionText, q.steps, q.finalAnswer, sourceQuestion = parsed.result.questions.single()),
+            programmingVerificationJson = JSONObject("""{"taskKind":"code_implementation","targetLanguage":"cpp"}"""),
+        )
+        assertFalse(ProgrammingVerifierAdapter().isApplicable(ctx))
+    }
+
+    @Test
+    fun p0Hardening_03_genuineCppImplementationRequest_triggersProgrammingValidation() {
+        val completeCpp = """
+            #include <iostream>
+            class Box {
+                int side;
+            public:
+                Box(int s) : side(s) {}
+                int getArea() const { return side * side; }
+            };
+            int main() {
+                Box b(4);
+                std::cout << b.getArea();
+                return 0;
+            }
+        """.trimIndent()
+        val cppQuestion = SolvedQuestion(
+            number = "H3",
+            questionText = "Write a complete C++ class Box with a constructor, getArea(), and main().",
+            finalAnswer = "Complete C++ Box class.",
+            questionType = "general",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "cpp")
+                put("code", completeCpp)
+            }).toString(),
+        )
+        val validRes = ProgrammingSolutionValidator.validateQuestion(cppQuestion)
+        assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, validRes.taskKind)
+        assertEquals(ProgrammingLanguage.CPP, validRes.detectedLanguage)
+        assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, validRes.status)
+
+        val incompleteRes = ProgrammingSolutionValidator.validateQuestion(cppQuestion.copy(blocksJson = ""))
+        assertEquals(ProgrammingValidationStatus.INVALID, incompleteRes.status)
+
+        val input = ProblemInput(
+            questionNumber = cppQuestion.number,
+            problemText = cppQuestion.questionText,
+            questionTypeHint = cppQuestion.questionType,
+            codeSnippets = listOf(completeCpp),
+            sourceQuestion = cppQuestion,
+        )
+        val understanding = ProblemUnderstandingEngine().understand(input)
+        assertEquals(TaskIntent.PROGRAMMING_IMPLEMENTATION, understanding.taskIntent)
+        val capEval = ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding))
+        assertEquals(CapabilityIds.PROGRAMMING_ANALYSIS, capEval?.capabilityId)
+        val ctx = VerificationCoordinator().buildContext(
+            problemInput = input,
+            solution = CandidateSolution(cppQuestion.questionText, emptyList(), cppQuestion.finalAnswer, codeSnippets = listOf(completeCpp), sourceQuestion = cppQuestion),
+        )
+        assertTrue(ProgrammingVerifierAdapter().isApplicable(ctx))
+
+        // Complete missing code cue (English + Arabic) also triggers programming validation
+        val completeMissingEn = cppQuestion.copy(
+            questionText = "Complete the missing C++ code for Box with getArea() and main().",
+        )
+        val completeMissingAr = cppQuestion.copy(
+            questionText = "أكمل الكود التالي بلغة C++ لإكمال دالة main().",
+        )
+        assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, ProgrammingSolutionValidator.validateQuestion(completeMissingEn).taskKind)
+        assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, ProgrammingSolutionValidator.validateQuestion(completeMissingAr).taskKind)
+    }
+
+    @Test
+    fun p0Hardening_04_genuineJavaImplementationRequest_triggersProgrammingValidation() {
+        val javaCode = """
+            public class Calculator {
+                public int add(int a, int b) { return a + b; }
+                public static void main(String[] args) {
+                    System.out.println(new Calculator().add(2, 3));
+                }
+            }
+        """.trimIndent()
+        val javaQuestion = SolvedQuestion(
+            number = "H4",
+            questionText = "Implement a Java class Calculator with a main method.",
+            finalAnswer = "Calculator implemented in Java.",
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "java")
+                put("code", javaCode)
+            }).toString(),
+        )
+        val res = ProgrammingSolutionValidator.validateQuestion(javaQuestion)
+        assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, res.taskKind)
+        assertEquals(ProgrammingLanguage.JAVA, res.detectedLanguage)
+        assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, res.status)
+
+        val input = ProblemInput(questionNumber = "H4", problemText = javaQuestion.questionText, codeSnippets = listOf(javaCode), sourceQuestion = javaQuestion)
+        val understanding = ProblemUnderstandingEngine().understand(input)
+        assertEquals(TaskIntent.PROGRAMMING_IMPLEMENTATION, understanding.taskIntent)
+        assertTrue(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)) != null)
+        val ctx = VerificationCoordinator().buildContext(
+            problemInput = input,
+            solution = CandidateSolution(javaQuestion.questionText, emptyList(), javaQuestion.finalAnswer, codeSnippets = listOf(javaCode), sourceQuestion = javaQuestion),
+        )
+        assertTrue(ProgrammingVerifierAdapter().isApplicable(ctx))
+    }
+
+    @Test
+    fun p0Hardening_05_genuinePythonImplementationRequest_triggersProgrammingValidation() {
+        val pyCode = """
+            def factorial(n):
+                return 1 if n <= 1 else n * factorial(n - 1)
+            print(factorial(5))
+        """.trimIndent()
+        val pyEn = SolvedQuestion(
+            number = "H5_EN",
+            questionText = "Write a Python function factorial(n) that computes n factorial.",
+            finalAnswer = "Python factorial function implemented.",
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "python")
+                put("code", pyCode)
+            }).toString(),
+        )
+        val pyAr = pyEn.copy(
+            number = "H5_AR",
+            questionText = "اكتب دالة بايثون factorial لحساب مضروب العدد.",
+        )
+
+        listOf(pyEn, pyAr).forEach { q ->
+            val res = ProgrammingSolutionValidator.validateQuestion(q)
+            assertEquals(ProgrammingTaskKind.CODE_IMPLEMENTATION, res.taskKind)
+            assertEquals(ProgrammingLanguage.PYTHON, res.detectedLanguage)
+            assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, res.status)
+
+            val input = ProblemInput(questionNumber = q.number, problemText = q.questionText, codeSnippets = listOf(pyCode), sourceQuestion = q)
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.PROGRAMMING_IMPLEMENTATION, understanding.taskIntent)
+            assertTrue(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)) != null)
+            val ctx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, emptyList(), q.finalAnswer, codeSnippets = listOf(pyCode), sourceQuestion = q),
+            )
+            assertTrue(ProgrammingVerifierAdapter().isApplicable(ctx))
+        }
+    }
+
+    @Test
+    fun p0Hardening_06_debuggingRequestWithBrokenCode_triggersDebuggingValidation() {
+        val fixedCpp = """
+            #include <iostream>
+            int main() {
+                int x = 10;
+                std::cout << x;
+                return 0;
+            }
+        """.trimIndent()
+        val debugEn = SolvedQuestion(
+            number = "H6_EN",
+            questionText = "Fix the broken C++ code below so it compiles without missing semicolon:\nint main() { int x = 10 std::cout << x; }",
+            finalAnswer = "Add missing semicolon after `int x = 10;`.",
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "cpp")
+                put("code", fixedCpp)
+            }).toString(),
+        )
+        val debugAr = debugEn.copy(
+            number = "H6_AR",
+            questionText = "اكتشف الخطأ وصحح الكود التالي بلغة C++:\nint main() { int x = 10 std::cout << x; }",
+        )
+
+        listOf(debugEn, debugAr).forEach { q ->
+            val res = ProgrammingSolutionValidator.validateQuestion(q)
+            assertEquals(ProgrammingTaskKind.DEBUG_FIX, res.taskKind)
+            assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, res.status)
+
+            val proseOnlyInvalid = ProgrammingSolutionValidator.validateQuestion(q.copy(blocksJson = ""))
+            assertEquals(ProgrammingValidationStatus.INVALID, proseOnlyInvalid.status)
+
+            val input = ProblemInput(questionNumber = q.number, problemText = q.questionText, codeSnippets = listOf(fixedCpp), sourceQuestion = q)
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.PROGRAMMING_DEBUGGING, understanding.taskIntent)
+            assertTrue(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)) != null)
+            val ctx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, emptyList(), q.finalAnswer, codeSnippets = listOf(fixedCpp), sourceQuestion = q),
+            )
+            assertTrue(ProgrammingVerifierAdapter().isApplicable(ctx))
+        }
+    }
+
+    @Test
+    fun p0Hardening_07_codeOutputTracingRequest_triggersOutputTracingValidation() {
+        val traceSnippet = "int a = 2;\nfor (int i = 0; i < 3; i++) { a += i; }\nstd::cout << a;"
+        val traceEn = SolvedQuestion(
+            number = "H7_EN",
+            questionText = "Trace the execution and predict the output of this C++ snippet:\n$traceSnippet",
+            finalAnswer = "5",
+            steps = listOf("i=0 -> a=2", "i=1 -> a=3", "i=2 -> a=5"),
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "cpp")
+                put("code", traceSnippet)
+            }).toString(),
+        )
+        val traceAr = traceEn.copy(
+            number = "H7_AR",
+            questionText = "ما هو ناتج تنفيذ هذا الكود بلغة C++؟\n$traceSnippet",
+        )
+
+        listOf(traceEn, traceAr).forEach { q ->
+            val res = ProgrammingSolutionValidator.validateQuestion(q)
+            assertEquals(ProgrammingTaskKind.OUTPUT_TRACE, res.taskKind)
+            assertEquals(ProgrammingValidationStatus.VERIFIED_STRUCTURE, res.status)
+
+            val input = ProblemInput(questionNumber = q.number, problemText = q.questionText, codeSnippets = listOf(traceSnippet), sourceQuestion = q)
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.OUTPUT_TRACING, understanding.taskIntent)
+            assertTrue(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)) != null)
+            val ctx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, q.steps, q.finalAnswer, codeSnippets = listOf(traceSnippet), sourceQuestion = q),
+            )
+            assertTrue(ProgrammingVerifierAdapter().isApplicable(ctx))
+        }
+    }
+
+    @Test
+    fun p0Hardening_08_trueFalseAndMcqWithProgrammingWords_remainNonProgramming() {
+        val snippet = "public static void main(String[] args) {}"
+        val tfWithProgWords = SolvedQuestion(
+            number = "H8_TF",
+            questionText = "True or False: In Java, you must write a class and main() function to execute a standalone program.",
+            finalAnswer = "True",
+            steps = listOf("Java standalone entry points reside inside a class."),
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "java")
+                put("code", snippet)
+            }).toString(),
+        )
+        val mcqWithProgWords = SolvedQuestion(
+            number = "H8_MCQ",
+            questionText = "Choose the correct answer: Which keyword is used to implement an interface or write a class in Java?\nA) implements\nB) debug\nC) trace\nD) malloc",
+            finalAnswer = "A",
+            steps = listOf("Classes use `implements` to implement an interface."),
+            questionType = "general",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "java")
+                put("code", "class Demo implements Runnable { public void run() {} }")
+            }).toString(),
+        )
+
+        listOf(tfWithProgWords, mcqWithProgWords).forEach { q ->
+            assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(q))
+            assertFalse(ProgrammingSolutionValidator.shouldAnnotateAsProgramming(q))
+            assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, ProgrammingSolutionValidator.validateQuestion(q).status)
+
+            val input = ProblemInput(questionNumber = q.number, problemText = q.questionText, questionTypeHint = q.questionType, sourceQuestion = q)
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.CONCEPTUAL_EXPLANATION, understanding.taskIntent)
+            assertNull(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)))
+            val ctx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, q.steps, q.finalAnswer, sourceQuestion = q),
+            )
+            assertFalse(ProgrammingVerifierAdapter().isApplicable(ctx))
+        }
+    }
+
+    @Test
+    fun p0Hardening_09_explicitNonProgrammingTypes_overrideContradictoryLegacyMetadata() {
+        val rawJson = """
+            {
+              "summaryTitle": "Mixed Non-Programming Types",
+              "subject": "Computer Science",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q_TF",
+                  "questionText": "Mark True or False: RAM loses contents when power is off.",
+                  "finalAnswer": "True",
+                  "steps": ["RAM is volatile memory."],
+                  "questionType": "true_false",
+                  "programmingVerification": { "taskKind": "code_implementation", "targetLanguage": "cpp" },
+                  "blocks": [{ "type": "code", "language": "cpp", "code": "// example note" }]
+                },
+                {
+                  "questionNumber": "Q_MCQ",
+                  "questionText": "Which Python keyword defines a function?\nA) def\nB) class\nC) void",
+                  "finalAnswer": "A",
+                  "steps": ["`def` defines functions in Python."],
+                  "questionType": "multiple_choice",
+                  "programmingVerification": { "taskKind": "debug_fix", "targetLanguage": "python" },
+                  "blocks": [{ "type": "code", "language": "python", "code": "def f(): pass" }]
+                },
+                {
+                  "questionNumber": "Q_THEORY",
+                  "questionText": "Define stack vs queue with conceptual examples.",
+                  "finalAnswer": "Stack is LIFO; queue is FIFO.",
+                  "steps": ["Stack pushes and pops at the top."],
+                  "questionType": "theory",
+                  "programmingVerification": { "taskKind": "code_implementation", "targetLanguage": "java" },
+                  "blocks": [{ "type": "code", "language": "java", "code": "Stack<Integer> s = new Stack<>();" }]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiPaperSolver.parseAndValidateSolutionJson(rawJson, "gemini-4-hydrogen")
+        parsed.programmingValidations.forEach { v ->
+            assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, v.status)
+            assertEquals(ProgrammingTaskKind.OTHER, v.taskKind)
+        }
+        val annotated = GeminiPaperSolver.applyValidationAnnotations(parsed)
+        annotated.questions.forEach { q ->
+            assertFalse(q.finalAnswer.contains("[Incomplete Code]"))
+            assertFalse(q.confidenceNote.contains("Code verification warning", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun p0Hardening_10_unknownOrMissingQuestionTypesWithCodeBlock_handledConservativelyWithoutRequiringCode() {
+        val supportingSnippet = "for (int i = 0; i < n; i++) {\n    sum += arr[i];\n}"
+        val missingType = SolvedQuestion(
+            number = "H10_EMPTY",
+            questionText = "Time complexity background for a single traversal loop over an array.",
+            finalAnswer = "O(n) linear time complexity.",
+            steps = listOf("The supporting snippet visits each of the n elements once."),
+            questionType = "",
+            blocksJson = JSONArray().put(JSONObject().apply {
+                put("type", "code")
+                put("language", "cpp")
+                put("code", supportingSnippet)
+            }).toString(),
+        )
+        val unknownType = missingType.copy(number = "H10_UNKNOWN", questionType = "unrecognized_custom_type")
+        val staleMeta = JSONObject("""{"taskKind":"code_implementation","targetLanguage":"cpp","requiresMainMethod":true}""")
+
+        listOf(missingType, unknownType).forEach { q ->
+            assertFalse(ProgrammingSolutionValidator.isProgrammingQuestion(q, staleMeta))
+            assertFalse(ProgrammingSolutionValidator.shouldAnnotateAsProgramming(q))
+            assertEquals(ProgrammingTaskKind.OTHER, ProgrammingSolutionValidator.classifyTask(q, staleMeta))
+            val res = ProgrammingSolutionValidator.validateQuestion(q, staleMeta)
+            assertEquals(ProgrammingValidationStatus.NOT_APPLICABLE, res.status)
+            assertTrue(res.issues.isEmpty())
+
+            val input = ProblemInput(
+                questionNumber = q.number,
+                problemText = q.questionText,
+                questionTypeHint = q.questionType,
+                codeSnippets = listOf(supportingSnippet),
+                sourceQuestion = q,
+            )
+            val understanding = ProblemUnderstandingEngine().understand(input)
+            assertEquals(TaskIntent.CONCEPTUAL_EXPLANATION, understanding.taskIntent)
+            assertNull(ProgrammingAnalysisCapability().evaluateApplicability(understanding, dummyAnalysisFor(understanding)))
+            val ctx = VerificationCoordinator().buildContext(
+                problemInput = input,
+                solution = CandidateSolution(q.questionText, q.steps, q.finalAnswer, codeSnippets = listOf(supportingSnippet), sourceQuestion = q),
+                programmingVerificationJson = staleMeta,
+            )
+            assertFalse(ProgrammingVerifierAdapter().isApplicable(ctx))
+        }
     }
 }

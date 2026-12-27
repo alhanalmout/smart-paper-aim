@@ -173,15 +173,6 @@ object ProgrammingAnalyzerRegistry {
  */
 object ProgrammingSolutionValidator {
 
-    private val PROGRAMMING_KEYWORDS_REGEX = Regex(
-        "(\\b(?:java|c\\+\\+|cpp|python|kotlin|c#|csharp|oop|object[- ]oriented|class|constructor|" +
-            "constructors|getter|getters|setter|setters|getarea|getdiameter|encapsulation|" +
-            "inheritance|polymorphism|abstraction|override|overload|public static void main|" +
-            "int main|std::cout|system\\.out\\.print|def\\s+__init__|syntax error|compiler|output)\\b|" +
-            "برمجة|كود|برنامج|كلاس|صنف|دالة\\s+بناء|باني|خطأ\\s+برمجي|مخرجات\\s+البرنامج)",
-        RegexOption.IGNORE_CASE,
-    )
-
     private val NON_PROGRAMMING_SUBJECT_REGEX = Regex(
         "(linear\\s+programming|simplex|feasible\\s+region|kinetic\\s+energy|ohm'?s\\s+law|" +
             "derivative|integral|round\\s+robin|turnaround\\s+time|gantt|subnet|throughput|" +
@@ -190,40 +181,107 @@ object ProgrammingSolutionValidator {
     )
 
     private val DEBUG_FIX_REGEX = Regex(
-        "(find\\s+(?:and\\s+fix\\s+)?the\\s+(?:bug|error|errors|mistake)|debug|fix\\s+the\\s+(?:code|program|bug|error)|" +
-            "correct\\s+the\\s+(?:code|program)|what\\s+is\\s+wrong\\s+with|spot\\s+the\\s+error|" +
-            "اكتشف\\s+الخطأ|صحح\\s+الكود|تصحيح\\s+(?:الكود|الخطأ)|خطأ\\s+برمجي)",
+        "(find\\s+(?:and\\s+(?:fix|correct)\\s+)?the\\s+(?:bug|error|errors|mistake|issue)|debug\\b|" +
+            "fix\\s+(?:the\\s+|this\\s+)?(?:broken\\s+)?(?:[a-zA-Z0-9+#_.-]+\\s+){0,2}(?:code|program|bug|error|errors|syntax|compilation)|" +
+            "correct\\s+(?:the\\s+|this\\s+)?(?:broken\\s+)?(?:[a-zA-Z0-9+#_.-]+\\s+){0,2}(?:code|program|bug|error)|" +
+            "what\\s+is\\s+wrong\\s+with\\s+(?:this|the)\\s+(?:code|program|snippet|loop|function)|spot\\s+the\\s+(?:error|bug)|" +
+            "اكتشف\\s+(?:الخطأ|الأخطاء)|(?:صحح|أصلح|اصلح)\\s+(?:هذا\\s+)?(?:الكود|البرنامج|الخطأ)|" +
+            "تصحيح\\s+(?:الكود|البرنامج|الخطأ)|خطأ\\s+برمجي)",
         RegexOption.IGNORE_CASE,
     )
 
     private val OUTPUT_TRACE_REGEX = Regex(
-        "(what\\s+(?:is|will\\s+be)\\s+the\\s+output|find\\s+the\\s+output|determine\\s+the\\s+output|" +
-            "predict\\s+the\\s+output|trace\\s+the\\s+(?:code|program|execution)|show\\s+the\\s+output|" +
-            "ما\\s+(?:هو|هي)\\s+(?:ناتج|المخرجات|مخرجات)|تتبع\\s+(?:الكود|البرنامج)|حدد\\s+المخرجات)",
+        "(what\\s+(?:is|will\\s+be)\\s+the\\s+(?:printed\\s+)?output|" +
+            "what\\s+does\\s+(?:this|the)\\s+(?:code|program|snippet|loop|function)\\s+(?:output|print|return)|" +
+            "find\\s+the\\s+output|determine\\s+the\\s+output|predict\\s+(?:the\\s+)?(?:execution\\s+)?output|" +
+            "trace\\s+(?:the\\s+)?(?:[a-zA-Z0-9+#_.-]+\\s+)?(?:code|program|script|function|loop|execution)|dry\\s+run|show\\s+the\\s+output|" +
+            "ما\\s+(?:هو|هي)\\s+(?:ناتج|مخرجات)\\s+(?:تنفيذ\\s+)?(?:هذا\\s+)?(?:الكود|البرنامج)?|" +
+            "تتبع\\s+(?:تنفيذ\\s+)?(?:الكود|البرنامج)|حدد\\s+(?:المخرجات|الناتج))",
         RegexOption.IGNORE_CASE,
     )
 
     private val CODE_IMPL_REGEX = Regex(
-        "(write\\s+(?:a\\s+)?(?:complete\\s+)?(?:program|code|class|function|method|script)|" +
-            "implement\\s+(?:a\\s+|the\\s+)?(?:class|program|method|function)|" +
-            "create\\s+(?:a\\s+)?class|design\\s+(?:a\\s+)?class|define\\s+(?:a\\s+)?class|" +
-            "build\\s+(?:a\\s+)?(?:class|program)|with\\s+(?:\\w+\\s+)?constructors?|" +
-            "getters?\\s+and\\s+setters?|in\\s+main\\b|include\\s+a\\s+main|" +
-            "اكتب\\s+(?:برنامج|كود|كلاس|دالة)|أنشئ\\s+(?:كلاس|صنف|برنامج)|صمم\\s+(?:كلاس|صنف)|" +
-            "تنفيذ\\s+الكود|دالة\\s+main)",
+        "((?:write|implement|create|design|build)\\s+(?:(?:a|an|the)\\s+)?(?:[a-zA-Z0-9+#_.-]+\\s+){0,3}(?:program|code|class|function|method|script|interface|struct)\\b|" +
+            "(?:complete|finish|fill\\s+in)\\s+(?:the\\s+)?(?:missing\\s+|broken\\s+|this\\s+)?(?:[a-zA-Z0-9+#_.-]+\\s+){0,2}(?:code|program|class|function|method)\\b|" +
+            "implement\\s+(?:a\\s+|an\\s+|the\\s+)?(?:(?:java|c\\+\\+|cpp|python|kotlin|c#|csharp|javascript|typescript)\\s+)?(?:stack|queue|linked\\s+list|tree|graph|binary\\s+search|sorting\\s+algorithm|algorithm)\\b|" +
+            "(?:write|implement|code)\\s+.{1,40}\\bin\\s+(?:java|c\\+\\+|cpp|python|kotlin|c#|csharp|javascript|typescript)\\b|" +
+            "define\\s+(?:a\\s+|an\\s+)?(?:(?:java|c\\+\\+|cpp|python|kotlin|c#|csharp)\\s+)?(?:class|struct|interface|function|method)\\s+(?:named|called|[a-zA-Z_]\\w*\\s*\\(|that\\b)|" +
+            "with\\s+(?:\\d+|one|two|three|four|five|واحد|اثنين|اثنان|ثلاثة|ثلاث|أربعة|خمسة)\\s+constructors?|getters?\\s+and\\s+setters?|" +
+            "\\bin\\s+(?:the\\s+)?main\\s*(?:method|function|\\(\\))|\\binclude\\s+a\\s+main\\b|" +
+            "اكتب\\s+(?:برنامج|كود|كلاس|دالة|صنف)|أنشئ\\s+(?:كلاس|صنف|برنامج|دالة)|صمم\\s+(?:كلاس|صنف|برنامج)|" +
+            "(?:أكمل|اكمل)\\s+(?:ال)?(?:كود|برنامج|دالة|كلاس)(?:\\s+الناقص)?|املأ\\s+الفراغ\\s+في\\s+الكود|" +
+            "برمج\\s+(?:دالة|برنامج|كلاس)|دالة\\s+main)",
         RegexOption.IGNORE_CASE,
     )
 
     private val THEORY_REGEX = Regex(
-        "(^(?:what\\s+is|define|explain|compare|differentiate|contrast|list\\s+the\\s+differences|why\\s+do\\s+we\\s+use)\\b|" +
+        "(^(?:what\\s+is|what\\s+are|define|explain|compare|differentiate|contrast|list\\s+the\\s+differences|why\\s+do\\s+we\\s+use|why\\s+is|how\\s+does|state\\s+the|discuss|describe|illustrate|summarize)\\b|" +
             "difference\\s+between|advantages\\s+and\\s+disadvantages|compare\\s+between|" +
-            "ما\\s+(?:هو|هي)|عرّف|اشرح|قارن\\s+بين|الفرق\\s+بين|مميزات\\s+و?عيوب)",
+            "ما\\s+(?:هو|هي|المقصود|الفرق|وظيفة|دور)|عرّف|عرف|اشرح|وضح|ناقش|قارن\\s+بين|الفرق\\s+بين|مميزات\\s+و?عيوب|مثال\\s+توضيحي)",
         RegexOption.IGNORE_CASE,
     )
 
     private val EXPLANATION_REQUEST_REGEX = Regex(
         "(explain|explanation|describe|walk\\s+through|comment|step[- ]by[- ]step|" +
             "اشرح|شرح|وضح|توضيح|خطوة\\s+بخطوة)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val TRUE_FALSE_RAW_TYPES = setOf(
+        "true_false", "true/false", "true_or_false", "tf", "t/f", "boolean", "yes_no",
+        "صح_أو_خطأ", "صح_ام_خطأ", "صح_أم_خطأ", "صح_وخطأ",
+    )
+
+    private val MCQ_RAW_TYPES = setOf(
+        "multiple_choice", "mcq", "choice", "single_choice", "اختيار_من_متعدد",
+    )
+
+    private val EXPLICIT_NON_PROGRAMMING_RAW_TYPES = TRUE_FALSE_RAW_TYPES + MCQ_RAW_TYPES + setOf(
+        "theory", "theoretical", "essay", "conceptual", "definition", "short_answer", "compare",
+        "fill_in_the_blank", "matching",
+        "math", "mathematics", "algebra", "calculus", "geometry", "linear_programming",
+        "physics", "mechanics", "optics", "electronics",
+        "cpu_scheduling", "scheduling", "os_scheduling", "operating_systems",
+        "networking", "network", "networks", "computer_networks",
+        "chemistry", "biology", "statistics", "probability", "discrete_mathematics", "digital_logic",
+        "truth_table", "سؤال_نظري", "نظري", "مقالي",
+    )
+
+    private val TRUE_FALSE_PROMPT_REGEX = Regex(
+        "(\\btrue\\s*(?:/|or|&)\\s*false\\b|\\(\\s*t\\s*/\\s*f\\s*\\)|\\bt\\s*/\\s*f\\b|" +
+            "\\bmark\\s+(?:t|true)\\s+or\\s+(?:f|false)\\b|" +
+            "\\b(?:state|indicate|decide|determine|check)\\s+(?:whether|if)\\b.{0,60}\\btrue\\b.{0,20}\\bfalse\\b|" +
+            "صح\\s*(?:أم|أو|و)\\s*خطأ|صواب\\s*(?:أم|أو|و)\\s*خطأ|ضع\\s+علامة\\s+(?:صح|✓|✗))",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val MCQ_PROMPT_REGEX = Regex(
+        "(\\bmultiple[- ]choice\\b|" +
+            "\\b(?:choose|select|pick|circle)\\s+the\\s+(?:correct|best|right)\\s+(?:answer|option|choice|statement)\\b|" +
+            "\\bwhich\\s+(?:of\\s+the\\s+following|one\\s+of\\s+the\\s+following)\\b|" +
+            "اختر\\s+(?:الإجابة|الاختيار)\\s+الصحيح|اختيار\\s+من\\s+متعدد)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val MCQ_OPTION_LINE_REGEX = Regex("(?m)^\\s*(?:[A-Ea-e][).]|\\([A-Ea-e]\\))\\s+\\S")
+    private val MCQ_INLINE_OPTION_REGEX = Regex("(?:^|\\s)\\(?[A-Da-d][).]\\s+\\S")
+    private val BOOLEAN_SINGLE_ANSWER_REGEX = Regex(
+        "^\\s*(?:answer\\s*[:\\-]\\s*)?(?:true|false|t|f|صح|خطأ|صواب)[\\s.!؟]*$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BOOLEAN_SUMMARY_ANSWER_REGEX = Regex(
+        "^\\s*(?:(?:true|false|صح|خطأ)\\s+(?:for|on)\\s+[\\d\\s,;:\\-a-zA-Z]+|" +
+            "(?:\\(?[\\da-zA-Z\\u0660-\\u0669]+\\)?[.):\\-→←\\s]+(?:true|false|t|f|صح|خطأ|صواب)[\\s,;.|،]*)+)\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CODE_SYNTAX_REGEX = Regex(
+        "(```|public\\s+(?:static\\s+)?(?:void|class|int|double|String)|private\\s+(?:int|double|String|boolean)|" +
+            "\\bint\\s+main\\s*\\(|std::cout|System\\.out\\.print|\\bdef\\s+\\w+\\s*\\(|\\bfun\\s+main\\s*\\(|" +
+            "Console\\.Write|\\bprint\\s*\\(|#include\\s*<|\\b(?:int|double|float|String|boolean)\\s+[a-zA-Z_]\\w*\\s*=|" +
+            "\\bfor\\s*\\([^;]*;[^;]*;|\\bwhile\\s*\\()",
+    )
+    private val PROGRAMMING_LANG_NAME_REGEX = Regex(
+        "(\\b(?:java|c\\+\\+|cpp|python|kotlin|c#|csharp|javascript|typescript|sql)\\b|جافا|بايثون|كوتلن|سي\\s*بلس\\s*بلس)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -246,28 +304,96 @@ object ProgrammingSolutionValidator {
     private val PLACEHOLDER_EXACT_WORDS = setOf(
         "class", "constructor", "method", "function", "program", "code", "output", "error", "table",
         "object", "objects", "attribute", "attributes", "getter", "getters", "setter", "setters",
+        "java", "python", "kotlin", "cpp", "csharp", "javascript", "typescript", "sql",
+        "complete", "simple", "small", "basic", "new", "main",
     )
 
-    fun isProgrammingQuestion(
-        question: SolvedQuestion,
-        programmingVerificationJson: JSONObject? = null,
+    internal fun normalizeQuestionType(raw: String?): String =
+        raw?.trim()?.lowercase(Locale.ROOT)?.replace('-', '_')?.replace(' ', '_').orEmpty()
+
+    internal fun isExplicitNonProgrammingType(rawType: String?): Boolean {
+        val norm = normalizeQuestionType(rawType)
+        if (norm.isEmpty() || norm == "general" || norm == "programming") return false
+        if (norm in EXPLICIT_NON_PROGRAMMING_RAW_TYPES) return true
+        val domain = QuestionDomain.fromRaw(rawType)
+        return domain in setOf(
+            QuestionDomain.MATHEMATICS,
+            QuestionDomain.PHYSICS,
+            QuestionDomain.CPU_SCHEDULING,
+            QuestionDomain.NETWORKING,
+            QuestionDomain.MULTIPLE_CHOICE,
+            QuestionDomain.THEORY,
+        )
+    }
+
+    internal fun isBooleanLikeFinalAnswer(finalAnswer: String): Boolean {
+        val trimmed = finalAnswer.trim()
+        if (trimmed.isEmpty()) return false
+        return BOOLEAN_SINGLE_ANSWER_REGEX.matches(trimmed) ||
+            BOOLEAN_SUMMARY_ANSWER_REGEX.matches(trimmed)
+    }
+
+    internal fun isTrueFalseQuestion(
+        questionText: String,
+        finalAnswer: String,
+        questionType: String = "",
+        blocks: List<SolutionBlock> = emptyList(),
     ): Boolean {
-        val domain = QuestionDomain.fromRaw(question.questionType)
-        if (domain == QuestionDomain.PROGRAMMING) return true
-
-        val declaredKind = programmingVerificationJson?.optString("taskKind")
-            ?.takeIf { it.isNotBlank() }
-            ?.let(ProgrammingTaskKind::fromRaw)
-        if (declaredKind != null && declaredKind != ProgrammingTaskKind.OTHER) return true
-
-        // Do not interfere with Linear Programming, CPU scheduling, physics, or non-programming math.
-        if (LinearProgrammingValidator.isLpProblem(question, null)) return false
-        if (domain in setOf(QuestionDomain.MATHEMATICS, QuestionDomain.PHYSICS, QuestionDomain.CPU_SCHEDULING, QuestionDomain.NETWORKING)) {
-            return false
+        if (normalizeQuestionType(questionType) in TRUE_FALSE_RAW_TYPES) return true
+        if (TRUE_FALSE_PROMPT_REGEX.containsMatchIn(questionText)) return true
+        val domain = QuestionDomain.fromRaw(questionType)
+        if (domain != QuestionDomain.PROGRAMMING && isBooleanLikeFinalAnswer(finalAnswer)) {
+            val isCodeTrace = OUTPUT_TRACE_REGEX.containsMatchIn(questionText) &&
+                (CODE_SYNTAX_REGEX.containsMatchIn(questionText) || blocks.any { it is SolutionBlock.Code })
+            if (!isCodeTrace) return true
         }
+        return false
+    }
 
-        val combined = "${question.questionText}\n${question.finalAnswer}\n${question.steps.joinToString("\n")}"
-        if (NON_PROGRAMMING_SUBJECT_REGEX.containsMatchIn(combined)) return false
+    internal fun isMcqQuestion(
+        questionText: String,
+        finalAnswer: String,
+        questionType: String = "",
+        blocks: List<SolutionBlock> = emptyList(),
+    ): Boolean {
+        if (normalizeQuestionType(questionType) in MCQ_RAW_TYPES) return true
+        if (QuestionDomain.fromRaw(questionType) == QuestionDomain.MULTIPLE_CHOICE) return true
+        if (blocks.any { it is SolutionBlock.Mcq }) return true
+        if (MCQ_PROMPT_REGEX.containsMatchIn(questionText)) return true
+        val lineOptionCount = MCQ_OPTION_LINE_REGEX.findAll(questionText).count()
+        if (lineOptionCount >= 2 && !CODE_IMPL_REGEX.containsMatchIn(questionText)) return true
+        val inlineOptionCount = MCQ_INLINE_OPTION_REGEX.findAll(questionText).count()
+        val singleLetterAnswer = Regex("^\\s*(?:option\\s+|choice\\s+|answer\\s*[:\\-]\\s*)?\\(?[A-Ea-e]\\)?\\.?\\s*$", RegexOption.IGNORE_CASE)
+            .matches(finalAnswer.trim())
+        return inlineOptionCount >= 3 && (singleLetterAnswer || !CODE_IMPL_REGEX.containsMatchIn(questionText))
+    }
+
+    internal fun hasGenuineProgrammingTask(
+        question: SolvedQuestion,
+        blocks: List<SolutionBlock> = emptyList(),
+    ): Boolean {
+        val qText = question.questionText
+        if (CODE_IMPL_REGEX.containsMatchIn(qText)) return true
+        if (DEBUG_FIX_REGEX.containsMatchIn(qText)) return true
+        if (OUTPUT_TRACE_REGEX.containsMatchIn(qText)) {
+            val hasCodeContext = CODE_SYNTAX_REGEX.containsMatchIn(qText) ||
+                PROGRAMMING_LANG_NAME_REGEX.containsMatchIn(qText) ||
+                blocks.any { it is SolutionBlock.Code }
+            if (hasCodeContext) return true
+        }
+        return false
+    }
+
+    internal fun isExplicitNonProgrammingContext(
+        question: SolvedQuestion,
+        subjectHint: String = "",
+        questionTypeHint: String = "",
+    ): Boolean {
+        if (LinearProgrammingValidator.isLpProblem(question, null)) return true
+        if (isExplicitNonProgrammingType(question.questionType)) return true
+        if (isExplicitNonProgrammingType(questionTypeHint)) return true
+        val normSubject = normalizeQuestionType(subjectHint)
+        if (normSubject.isNotEmpty() && isExplicitNonProgrammingType(subjectHint)) return true
 
         val parsed = AdaptiveSolutionParser.parse(
             blocksJson = question.blocksJson,
@@ -276,36 +402,116 @@ object ProgrammingSolutionValidator {
             questionText = question.questionText,
             questionType = question.questionType,
         )
-        if (parsed.blocks.any { it is SolutionBlock.Code }) return true
+        if (isTrueFalseQuestion(question.questionText, question.finalAnswer, question.questionType, parsed.blocks)) {
+            return true
+        }
+        if (isMcqQuestion(question.questionText, question.finalAnswer, question.questionType, parsed.blocks)) {
+            return true
+        }
 
-        return PROGRAMMING_KEYWORDS_REGEX.containsMatchIn(question.questionText)
+        val hasGenuine = hasGenuineProgrammingTask(question, parsed.blocks)
+        val combined = "${question.questionText}\n${question.finalAnswer}\n${question.steps.joinToString("\n")}"
+        if (NON_PROGRAMMING_SUBJECT_REGEX.containsMatchIn(combined) && !hasGenuine) return true
+
+        val effectiveType = question.questionType.ifBlank { questionTypeHint }
+        val effectiveNorm = normalizeQuestionType(effectiveType)
+        if (effectiveNorm in setOf("general", "theory", "theoretical", "essay", "conceptual") && !hasGenuine) {
+            return true
+        }
+        if (QuestionDomain.fromRaw(effectiveType) != QuestionDomain.PROGRAMMING && !hasGenuine) {
+            return true
+        }
+        return false
+    }
+
+    fun shouldAnnotateAsProgramming(question: SolvedQuestion): Boolean {
+        if (isExplicitNonProgrammingContext(question)) return false
+        if (!isProgrammingQuestion(question, null)) return false
+        val parsed = AdaptiveSolutionParser.parse(
+            blocksJson = question.blocksJson,
+            steps = question.steps,
+            finalAnswer = question.finalAnswer,
+            questionText = question.questionText,
+            questionType = question.questionType,
+        )
+        return hasGenuineProgrammingTask(question, parsed.blocks)
+    }
+
+    fun isProgrammingQuestion(
+        question: SolvedQuestion,
+        programmingVerificationJson: JSONObject? = null,
+    ): Boolean {
+        // Explicit non-programming types, LP, T/F, MCQ, Boolean answers, and non-programming subjects
+        // must never be overridden by legacy/incorrect programmingVerificationJson or stray keywords.
+        if (LinearProgrammingValidator.isLpProblem(question, null)) return false
+        if (isExplicitNonProgrammingType(question.questionType)) return false
+
+        val parsed = AdaptiveSolutionParser.parse(
+            blocksJson = question.blocksJson,
+            steps = question.steps,
+            finalAnswer = question.finalAnswer,
+            questionText = question.questionText,
+            questionType = question.questionType,
+        )
+        if (isTrueFalseQuestion(question.questionText, question.finalAnswer, question.questionType, parsed.blocks)) {
+            return false
+        }
+        if (isMcqQuestion(question.questionText, question.finalAnswer, question.questionType, parsed.blocks)) {
+            return false
+        }
+
+        val domain = QuestionDomain.fromRaw(question.questionType)
+        val hasGenuine = hasGenuineProgrammingTask(question, parsed.blocks)
+        val combined = "${question.questionText}\n${question.finalAnswer}\n${question.steps.joinToString("\n")}"
+        if (NON_PROGRAMMING_SUBJECT_REGEX.containsMatchIn(combined) && !hasGenuine) return false
+
+        // General / empty / unknown questionType must require a genuine programming operation;
+        // illustrative code blocks or stale metadata alone must never activate programming validation.
+        if (domain != QuestionDomain.PROGRAMMING) {
+            return hasGenuine
+        }
+
+        return true
     }
 
     fun classifyTask(
         question: SolvedQuestion,
         programmingVerificationJson: JSONObject? = null,
     ): ProgrammingTaskKind {
-        val qText = question.questionText
-        val declared = programmingVerificationJson?.optString("taskKind")
-            ?.takeIf { it.isNotBlank() }
-            ?.let(ProgrammingTaskKind::fromRaw)
-            ?.takeIf { it != ProgrammingTaskKind.OTHER }
+        if (!isProgrammingQuestion(question, programmingVerificationJson)) {
+            return ProgrammingTaskKind.OTHER
+        }
 
-        // Guard against misclassifying an explicit implementation prompt as theory
+        val parsed = AdaptiveSolutionParser.parse(
+            blocksJson = question.blocksJson,
+            steps = question.steps,
+            finalAnswer = question.finalAnswer,
+            questionText = question.questionText,
+            questionType = question.questionType,
+        )
+        val qText = question.questionText
+        val hasGenuine = hasGenuineProgrammingTask(question, parsed.blocks)
+
+        // Genuine requested programming operations always take priority
         if (CODE_IMPL_REGEX.containsMatchIn(qText)) {
             return ProgrammingTaskKind.CODE_IMPLEMENTATION
         }
         if (DEBUG_FIX_REGEX.containsMatchIn(qText)) {
             return ProgrammingTaskKind.DEBUG_FIX
         }
-        if (OUTPUT_TRACE_REGEX.containsMatchIn(qText)) {
+        if (OUTPUT_TRACE_REGEX.containsMatchIn(qText) && hasGenuine) {
             return ProgrammingTaskKind.OUTPUT_TRACE
-        }
-        if (declared != null) {
-            return declared
         }
         if (THEORY_REGEX.containsMatchIn(qText)) {
             return ProgrammingTaskKind.THEORY_EXPLANATION
+        }
+
+        val declared = programmingVerificationJson?.optString("taskKind")
+            ?.takeIf { it.isNotBlank() }
+            ?.let(ProgrammingTaskKind::fromRaw)
+            ?.takeIf { it != ProgrammingTaskKind.OTHER }
+        if (declared == ProgrammingTaskKind.THEORY_EXPLANATION) {
+            return declared
         }
         return ProgrammingTaskKind.OTHER
     }
@@ -478,6 +684,18 @@ object ProgrammingSolutionValidator {
                 summaryMessage = issues.joinToString(" ").ifBlank {
                     "Output trace answer verified structurally."
                 },
+            )
+        }
+
+        if (taskKind !in setOf(ProgrammingTaskKind.CODE_IMPLEMENTATION, ProgrammingTaskKind.DEBUG_FIX)) {
+            return ProgrammingValidationResult(
+                status = ProgrammingValidationStatus.NOT_APPLICABLE,
+                taskKind = taskKind,
+                detectedLanguage = reqs.targetLanguage,
+                requirements = reqs,
+                codeBlocksFound = codeBlocks.size,
+                tableBlocksFound = tableBlocks.size,
+                executionResult = NoOpCodeExecutionSandbox.execute(reqs.targetLanguage, ""),
             )
         }
 

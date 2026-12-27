@@ -361,15 +361,22 @@ class ProgrammingAnalysisCapability : OrchestrationCapability {
         understanding: ProblemUnderstanding,
         analysis: ProblemAnalysis,
     ): CapabilityEvaluation? {
-        val isProgrammingDomain = understanding.primaryDomain in descriptor.supportedDomains ||
-            understanding.secondaryDomains.any { it in descriptor.supportedDomains }
+        val candidate = understanding.sourceQuestion ?: SolvedQuestion(
+            number = understanding.questionNumber,
+            questionText = understanding.originalStatement,
+            finalAnswer = "",
+            steps = emptyList(),
+            questionType = "",
+        )
+        if (ProgrammingSolutionValidator.isExplicitNonProgrammingContext(candidate)) return null
+
+        val extraCodeBlocks = understanding.artifacts.codeSnippets
+            .filter { it.isNotBlank() }
+            .map { com.example.ui.solution.SolutionBlock.Code(code = it, language = "text") }
+        val hasGenuineTask = ProgrammingSolutionValidator.hasGenuineProgrammingTask(candidate, extraCodeBlocks)
         val isProgrammingTask = understanding.taskIntent in descriptor.supportedIntents
-        // Never invoke Programming validator on non-programming pure conceptual/theory questions
-        if (!isProgrammingDomain && !isProgrammingTask) return null
-        if (understanding.taskIntent == TaskIntent.CONCEPTUAL_EXPLANATION &&
-            understanding.artifacts.codeSnippets.isEmpty() &&
-            !isProgrammingDomain
-        ) return null
+        // Never invoke Programming validator on conceptual/general questions even if they include code examples
+        if (!isProgrammingTask && !hasGenuineTask) return null
 
         return CapabilityEvaluation(
             capabilityId = descriptor.id,
@@ -387,7 +394,7 @@ class ProgrammingAnalysisCapability : OrchestrationCapability {
             questionText = u.originalStatement,
             finalAnswer = "",
             steps = emptyList(),
-            questionType = "programming",
+            questionType = "",
         )
         val progJson = u.programmingVerificationRawJson.takeIf { it.isNotBlank() }?.let {
             runCatching { JSONObject(it) }.getOrNull()

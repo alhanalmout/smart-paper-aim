@@ -79,7 +79,14 @@ class ProblemUnderstandingEngine(
 
         val formulaSnippets = buildList {
             parsedBlocks.filterIsInstance<SolutionBlock.Formula>().forEach { add(it.latex) }
-            EQUATION_LINE_REGEX.findAll(nonCodeText).forEach { add(it.value.trim()) }
+            EQUATION_LINE_REGEX.findAll(nonCodeText)
+                .map { it.value.trim() }
+                .filter { line ->
+                    '{' !in line && '}' !in line && ';' !in line &&
+                        "std::" !in line && "System.out" !in line &&
+                        !Regex("^\\s*(?:int|double|float|boolean|char|String|var|let|const)\\b").containsMatchIn(line)
+                }
+                .forEach { add(it) }
         }.distinct()
 
         val diagramNotes = buildList {
@@ -125,6 +132,8 @@ class ProblemUnderstandingEngine(
         val units = extractUnits(combinedText)
         val unknowns = extractUnknowns(combinedText, lower)
         val intent = classifyTaskIntent(
+            input = input,
+            combinedText = combinedText,
             nonCodeText = nonCodeText,
             lower = lower,
             primaryDomain = primaryDomain,
@@ -327,6 +336,11 @@ class ProblemUnderstandingEngine(
         addIfPositive(AcademicDomain.COMPUTER_NETWORKS, networkingHits * 3, "Protocols & Network Performance")
 
         // General Mathematics
+        val nonCodeLower = nonCodeText.lowercase(Locale.ROOT)
+        val hasPureProgTask = (DEBUG_INTENT_REGEX.containsMatchIn(nonCodeLower) ||
+            IMPL_INTENT_REGEX.containsMatchIn(nonCodeLower) ||
+            TRACE_INTENT_REGEX.containsMatchIn(nonCodeLower)) &&
+            !CALC_INTENT_REGEX.containsMatchIn(nonCodeLower)
         val mathHits = countMatches(
             lower,
             listOf(
@@ -334,8 +348,8 @@ class ProblemUnderstandingEngine(
                 "eigenvalue", "eigenvector", "differential equation", "polynomial", "quadratic", "factor",
                 "limit", "trigonometry", "logarithm", "simplify", "equation", "roots of", "احسب", "أوجد قيمة", "تفاضل", "تكامل",
             ),
-        ) + (if (ARITHMETIC_OR_EQUATION_REGEX.containsMatchIn(nonCodeText)) 3 else 0) +
-            (if (artifacts.formulaSnippets.isNotEmpty()) 3 else 0)
+        ) + (if (!hasPureProgTask && ARITHMETIC_OR_EQUATION_REGEX.containsMatchIn(nonCodeText)) 3 else 0) +
+            (if (!hasPureProgTask && artifacts.formulaSnippets.isNotEmpty()) 3 else 0)
         addIfPositive(AcademicDomain.MATHEMATICS, mathHits * 2, "Algebra / Calculus / Linear Algebra")
 
         val chemHits = countMatches(lower, listOf("molarity", "molar mass", "molecular weight", "g/mol", "mole", "stoichiometry", "ph ", "titration", "enthalpy", "gibbs", "equilibrium constant", "oxidation", "reduction"))
@@ -347,7 +361,7 @@ class ProblemUnderstandingEngine(
         // General programming cue when no specific language scored higher
         val genericProgHits = countMatches(
             lower,
-            listOf("write a program", "write code", "implement a function", "implement a class", "debug", "compile", "syntax error", "pseudocode", "output of", "trace the"),
+            listOf("write a program", "write code", "implement a function", "implement a class", "debug", "compile error", "syntax error", "pseudocode", "trace the"),
         )
         if (genericProgHits > 0 && cppHits == 0 && javaHits == 0 && pyHits == 0) {
             val langHint = input.questionTypeHint.lowercase(Locale.ROOT)
@@ -435,6 +449,8 @@ class ProblemUnderstandingEngine(
     }
 
     private fun classifyTaskIntent(
+        input: ProblemInput,
+        combinedText: String,
         nonCodeText: String,
         lower: String,
         primaryDomain: AcademicDomain,
@@ -444,12 +460,36 @@ class ProblemUnderstandingEngine(
     ): TaskIntent {
         if (isInsufficient) return TaskIntent.INSUFFICIENT_DATA
 
-        val isDebug = DEBUG_INTENT_REGEX.containsMatchIn(lower)
-        val isTrace = TRACE_INTENT_REGEX.containsMatchIn(lower)
-        val isImpl = IMPL_INTENT_REGEX.containsMatchIn(lower)
-        val isProof = PROOF_INTENT_REGEX.containsMatchIn(lower)
-        val isCalc = CALC_INTENT_REGEX.containsMatchIn(lower) || ARITHMETIC_OR_EQUATION_REGEX.containsMatchIn(nonCodeText)
-        val isDataAnalysis = DATA_INTENT_REGEX.containsMatchIn(lower) ||
+        val effectiveType = input.questionTypeHint.ifBlank { input.sourceQuestion?.questionType.orEmpty() }
+        val nonCodeLower = nonCodeText.ifBlank { combinedText }.lowercase(Locale.ROOT)
+        val isNonCodingAssessment = com.example.ai.ProgrammingSolutionValidator.isExplicitNonProgrammingType(
+            effectiveType
+        ) || com.example.ai.ProgrammingSolutionValidator.isTrueFalseQuestion(
+            questionText = nonCodeText.ifBlank { combinedText },
+            finalAnswer = input.sourceQuestion?.finalAnswer.orEmpty(),
+            questionType = effectiveType,
+        ) || com.example.ai.ProgrammingSolutionValidator.isMcqQuestion(
+            questionText = nonCodeText.ifBlank { combinedText },
+            finalAnswer = input.sourceQuestion?.finalAnswer.orEmpty(),
+            questionType = effectiveType,
+        )
+
+        val hasTraceContext = artifacts.codeSnippets.isNotEmpty() ||
+            primaryDomain in setOf(
+                AcademicDomain.CPP,
+                AcademicDomain.JAVA,
+                AcademicDomain.PYTHON,
+                AcademicDomain.DATA_STRUCTURES_ALGORITHMS,
+            ) ||
+            TRACE_EXPLICIT_CODE_REGEX.containsMatchIn(nonCodeLower)
+
+        val isDebug = !isNonCodingAssessment && DEBUG_INTENT_REGEX.containsMatchIn(nonCodeLower)
+        val isTrace = !isNonCodingAssessment && TRACE_INTENT_REGEX.containsMatchIn(nonCodeLower) && hasTraceContext
+        val isImpl = !isNonCodingAssessment && IMPL_INTENT_REGEX.containsMatchIn(nonCodeLower)
+        val isProof = PROOF_INTENT_REGEX.containsMatchIn(nonCodeLower)
+        val isCalc = CALC_INTENT_REGEX.containsMatchIn(nonCodeLower) ||
+            (!(isDebug || isTrace || isImpl) && ARITHMETIC_OR_EQUATION_REGEX.containsMatchIn(nonCodeText))
+        val isDataAnalysis = DATA_INTENT_REGEX.containsMatchIn(nonCodeLower) ||
             (artifacts.hasTables && primaryDomain in setOf(AcademicDomain.STATISTICS, AcademicDomain.PROBABILITY, AcademicDomain.COMPUTER_NETWORKS))
 
         val distinctTasksCount = listOf(isDebug, isTrace, isImpl, isProof, isCalc, isDataAnalysis).count { it }
@@ -464,9 +504,8 @@ class ProblemUnderstandingEngine(
             isProof -> TaskIntent.PROOF_OR_DERIVATION
             isDataAnalysis -> TaskIntent.DATA_ANALYSIS
             isCalc -> TaskIntent.CALCULATION
-            primaryDomain == AcademicDomain.THEORETICAL || THEORETICAL_CUE_REGEX.containsMatchIn(lower) ->
+            isNonCodingAssessment || primaryDomain == AcademicDomain.THEORETICAL || THEORETICAL_CUE_REGEX.containsMatchIn(nonCodeLower) ->
                 TaskIntent.CONCEPTUAL_EXPLANATION
-            artifacts.codeSnippets.isNotEmpty() -> TaskIntent.PROGRAMMING_IMPLEMENTATION
             else -> TaskIntent.CONCEPTUAL_EXPLANATION
         }
     }
@@ -633,9 +672,7 @@ class ProblemUnderstandingEngine(
         ) {
             return VerificationLevel.MATHEMATICAL_CONSTRAINT_CHECK
         }
-        if (primaryDomain in setOf(AcademicDomain.CPP, AcademicDomain.JAVA, AcademicDomain.PYTHON, AcademicDomain.DATA_STRUCTURES_ALGORITHMS) ||
-            intent in setOf(TaskIntent.PROGRAMMING_IMPLEMENTATION, TaskIntent.PROGRAMMING_DEBUGGING, TaskIntent.OUTPUT_TRACING)
-        ) {
+        if (intent in setOf(TaskIntent.PROGRAMMING_IMPLEMENTATION, TaskIntent.PROGRAMMING_DEBUGGING, TaskIntent.OUTPUT_TRACING)) {
             return VerificationLevel.PROGRAMMING_STRUCTURAL_AND_TRACE_CHECK
         }
         if (intent == TaskIntent.CALCULATION || intent == TaskIntent.DATA_ANALYSIS || knownData.isNotEmpty()) {
@@ -661,13 +698,14 @@ class ProblemUnderstandingEngine(
         private val UNIT_REGEX = Regex("\\b\\d+(?:\\.\\d+)?\\s*(m/s\\^2|m/s²|m/s|kg|N|J|W|Pa|V|mV|kV|A|mA|ohm|ohms|Ω|µF|uF|mH|Hz|kHz|MHz|Mbps|Gbps|ms|hours|min|s)\\b")
         private val UNKNOWN_TARGET_REGEX = Regex("(?:find|calculate|compute|determine|solve\\s+for|evaluate|أوجد|احسب)\\s+(?:the\\s+)?([a-zA-Z0-9_\\u0600-\\u06FF\\s,^/()-]{1,60}?)(?:[?.\\n]|$|\\s+given|\\s+if|\\s+when)", RegexOption.IGNORE_CASE)
 
-        private val DEBUG_INTENT_REGEX = Regex("\\b(?:debug|fix\\s+(?:the\\s+)?(?:bug|error|code)|find\\s+(?:the\\s+)?(?:bug|error|issue)|compile\\s+error|runtime\\s+error|syntax\\s+error|why\\s+does\\s+(?:this|it)\\s+(?:fail|crash))\\b", RegexOption.IGNORE_CASE)
-        private val TRACE_INTENT_REGEX = Regex("\\b(?:output\\s+of|printed\\s+output|what\\s+(?:is|will\\s+be)\\s+the\\s+(?:printed\\s+)?output|trace\\s+(?:the\\s+)?(?:[a-z0-9+#.-]+\\s+)?(?:code|program|script|function|loop|execution)|predict\\s+the\\s+output|dry\\s+run|what\\s+does\\s+(?:this|the\\s+code)\\s+print)\\b", RegexOption.IGNORE_CASE)
-        private val IMPL_INTENT_REGEX = Regex("\\b(?:write\\s+(?:a\\s+)?(?:complete\\s+)?(?:program|class|function|method|code)|implement\\s+(?:a|an|the)?|create\\s+(?:a\\s+)?class|code\\s+in\\s+(?:java|c\\+\\+|python|kotlin))\\b", RegexOption.IGNORE_CASE)
+        private val DEBUG_INTENT_REGEX = Regex("(?:\\b(?:debug|fix\\s+(?:the\\s+|this\\s+)?(?:broken\\s+)?(?:[a-z0-9+#_.-]+\\s+){0,2}(?:bug|error|errors|code|program)|correct\\s+(?:the\\s+|this\\s+)?(?:broken\\s+)?(?:[a-z0-9+#_.-]+\\s+){0,2}(?:code|program|bug|error)|find\\s+(?:and\\s+(?:fix|correct)\\s+)?(?:the\\s+)?(?:bug|error|issue|mistake)|compile\\s+error|runtime\\s+error|syntax\\s+error|why\\s+does\\s+(?:this|it)\\s+(?:fail|crash)|what\\s+is\\s+wrong\\s+with\\s+(?:this|the)\\s+(?:code|program|snippet|loop|function))\\b|اكتشف\\s+(?:الخطأ|الأخطاء)|(?:صحح|أصلح|اصلح)\\s+(?:هذا\\s+)?(?:الكود|البرنامج|الخطأ)|تصحيح\\s+(?:الكود|البرنامج|الخطأ))", RegexOption.IGNORE_CASE)
+        private val TRACE_INTENT_REGEX = Regex("(?:\\b(?:output\\s+of|printed\\s+output|what\\s+(?:is|will\\s+be)\\s+the\\s+(?:printed\\s+)?output|find\\s+the\\s+output|determine\\s+the\\s+output|show\\s+the\\s+output|trace\\s+(?:the\\s+)?(?:[a-z0-9+#.-]+\\s+)?(?:code|program|script|function|loop|execution)|predict\\s+(?:the\\s+)?(?:execution\\s+)?output|dry\\s+run|what\\s+does\\s+(?:this|the)\\s+(?:code|program|snippet|loop|function)\\s+(?:print|output|return))\\b|ما\\s+(?:هو|هي)\\s+(?:ناتج|مخرجات)\\s+(?:تنفيذ\\s+)?(?:هذا\\s+)?(?:الكود|البرنامج)?|تتبع\\s+(?:تنفيذ\\s+)?(?:الكود|البرنامج)|حدد\\s+(?:المخرجات|الناتج))", RegexOption.IGNORE_CASE)
+        private val TRACE_EXPLICIT_CODE_REGEX = Regex("(?:\\b(?:code|program|script|function|loop)\\b|الكود|البرنامج)", RegexOption.IGNORE_CASE)
+        private val IMPL_INTENT_REGEX = Regex("(?:\\b(?:write\\s+(?:a\\s+|an\\s+|the\\s+)?(?:complete\\s+)?(?:[a-z0-9+#_.-]+\\s+){0,2}(?:program|class|function|method|code|script|interface|struct)|implement\\s+(?:a|an|the)?|(?:create|design|build)\\s+(?:a\\s+|an\\s+)?(?:[a-z0-9+#_.-]+\\s+){0,2}(?:program|code|class|function|method|script|interface|struct)|(?:complete|finish|fill\\s+in)\\s+(?:the\\s+)?(?:missing\\s+|broken\\s+|this\\s+)?(?:[a-z0-9+#_.-]+\\s+){0,2}(?:code|program|class|function|method)|code\\s+in\\s+(?:java|c\\+\\+|python|kotlin))\\b|اكتب\\s+(?:برنامج|كود|كلاس|دالة|صنف)|أنشئ\\s+(?:كلاس|صنف|برنامج|دالة)|صمم\\s+(?:كلاس|صنف|برنامج)|(?:أكمل|اكمل)\\s+(?:ال)?(?:كود|برنامج|دالة|كلاس))", RegexOption.IGNORE_CASE)
         private val PROOF_INTENT_REGEX = Regex("\\b(?:prove\\s+that|show\\s+that|derive\\s+(?:the\\s+)?(?:formula|equation)|by\\s+mathematical\\s+induction|أثبت\\s+أن|برهن)\\b", RegexOption.IGNORE_CASE)
         private val CALC_INTENT_REGEX = Regex("\\b(?:calculate|compute|evaluate|solve|maximize|minimize|find\\s+(?:the\\s+)?(?:value|current|voltage|velocity|acceleration|mean|variance|probability|shortest|area|sum|total)|احسب|أوجد)\\b", RegexOption.IGNORE_CASE)
         private val DATA_INTENT_REGEX = Regex("\\b(?:from\\s+the\\s+table|analyze\\s+the\\s+data|sample\\s+data|dataset|mean\\s+and\\s+standard\\s+deviation|histogram|regression)\\b", RegexOption.IGNORE_CASE)
-        private val THEORETICAL_CUE_REGEX = Regex("\\b(?:explain|define|what\\s+is|compare\\s+and\\s+contrast|difference\\s+between|advantages|disadvantages|state\\s+the\\s+principle|اشرح|عرف|ما\\s+هو|قارن)\\b", RegexOption.IGNORE_CASE)
+        private val THEORETICAL_CUE_REGEX = Regex("(?:\\b(?:explain|define|what\\s+is|what\\s+are|compare\\s+and\\s+contrast|difference\\s+between|advantages|disadvantages|state\\s+the\\s+principle|illustrate)\\b|اشرح|عرف|عرّف|وضح|ناقش|ما\\s+هو|ما\\s+هي|قارن|مثال\\s+توضيحي)", RegexOption.IGNORE_CASE)
         private val VAGUE_MISSING_INFO_REGEX = Regex("\\b(?:diagram\\s+not\\s+shown|missing\\s+value|see\\s+missing|cropped|cut\\s+off|\\[unreadable\\]|unknown\\s+parameters?)\\b", RegexOption.IGNORE_CASE)
         private val VAGUE_NO_VALUES_REGEX = Regex("\\b(?:find\\s+the\\s+value|compute\\s+the\\s+result|solve\\s+using\\s+the\\s+given|as\\s+shown\\s+in\\s+the\\s+missing)\\b", RegexOption.IGNORE_CASE)
         private val PARTIAL_SOLVE_POSSIBLE_REGEX = Regex("\\b(?:partial|remaining\\s+rows?|other\\s+parts?|for\\s+row\\s+1)\\b", RegexOption.IGNORE_CASE)
