@@ -81,6 +81,59 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Validate golden dataset structure
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("test-dataset")
+          image_dir = root / "images"
+          manifest_path = root / "expected-answers.json"
+          if not manifest_path.is_file():
+              raise SystemExit("Missing test-dataset/expected-answers.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if not isinstance(manifest, dict) or not manifest:
+              raise SystemExit("Golden manifest must be a non-empty JSON object")
+
+          total = 0
+          missing_images = []
+          errors = []
+          for filename, entry in manifest.items():
+              image_path = image_dir / filename
+              if not image_path.is_file():
+                  missing_images.append(filename)
+                  continue
+              if image_path.stat().st_size < 128:
+                  errors.append(f"{filename}: image file is empty or suspiciously small")
+              if not isinstance(entry, dict) or not isinstance(entry.get("questions"), list) or not entry["questions"]:
+                  errors.append(f"{filename}: missing non-empty questions array")
+                  continue
+              seen_ids = set()
+              for question in entry["questions"]:
+                  if not isinstance(question, dict):
+                      errors.append(f"{filename}: question entry must be an object")
+                      continue
+                  qid = str(question.get("id", "")).strip()
+                  qtype = str(question.get("type", "")).strip()
+                  answer = str(question.get("expected_answer", "")).strip()
+                  if not qid or qid in seen_ids:
+                      errors.append(f"{filename}: question IDs must be present and unique (got {qid!r})")
+                  seen_ids.add(qid)
+                  if qtype not in {"MCQ", "True/False"}:
+                      errors.append(f"{filename} Q{qid}: unsupported or missing type {qtype!r}")
+                  if not answer:
+                      errors.append(f"{filename} Q{qid}: expected_answer is empty")
+                  total += 1
+
+          if missing_images:
+              errors.append("Missing referenced images: " + ", ".join(missing_images))
+          if errors:
+              raise SystemExit("Golden dataset validation failed:\\n- " + "\\n- ".join(errors))
+          print(f"Golden dataset structure valid: {len(manifest)} image manifests, {total} questions.")
+          print("Note: this validates fixture integrity, not the academic correctness of the answer key.")
+          PY
+
       - name: Run JVM unit tests and assemble debug APK
         run: |
           chmod +x ./gradlew
