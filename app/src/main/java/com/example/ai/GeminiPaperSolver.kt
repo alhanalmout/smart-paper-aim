@@ -2156,7 +2156,7 @@ class GeminiPaperSolver internal constructor(
                 (initialAuditByNumber[key(question)] ?: QuestionIntegrityAudit()).copy(correctionOmitted = true)
             }
             fun <T> appendAlignedMissing(corrected: List<T>, original: List<T>): List<T> =
-                if (original.size == initialQuestions.size) {
+                if (original.size == initialQuestions.size && corrected.size == correctedQuestions.size) {
                     corrected + missingEntries.map { (index, _) -> original[index] }
                 } else corrected
 
