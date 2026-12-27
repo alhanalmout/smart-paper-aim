@@ -140,6 +140,7 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
       - name: Run instrumented tests and verify app launch on headless emulator
+        if: github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
