@@ -22,6 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.UnknownHostException
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -570,6 +571,55 @@ class AnswerIntegrityIntegrationTest {
         assertEquals(ConsolidatedVerificationStatus.INSUFFICIENT_DATA, outcome.status)
         assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_mcq_insufficient_1" })
         assertTrue(outcome.evidence.any { it.evidenceId == "ev_xstep_mcq_insufficient_2" })
+    }
+
+    @Test
+    fun compactRecovery_afterPrimaryFailover_usesFastFallbackModelInsteadOfPrimaryAgain() = runTest {
+        val compactJson = """
+            {
+              "summaryTitle": "Basic Arithmetic",
+              "subject": "Mathematics",
+              "detectedLanguage": "ENGLISH",
+              "questions": [
+                {
+                  "questionNumber": "Q1",
+                  "questionText": "Solve 2x + 5 = 17.",
+                  "finalAnswer": "x = 6",
+                  "steps": ["2x + 5 = 17", "2x = 12", "x = 6"],
+                  "confidenceNote": ""
+                }
+              ]
+            }
+        """.trimIndent()
+        val visitedModes = mutableListOf<SolverAttemptMode>()
+        val solver = GeminiPaperSolver { mode, _, _ ->
+            visitedModes += mode
+            when (mode) {
+                SolverAttemptMode.PRIMARY_ADAPTIVE -> throw UnknownHostException("test network failure")
+                SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE -> SolverStreamOutcome(
+                    text = "",
+                    finishReason = FinishReason.MAX_TOKENS,
+                    modelUsed = mode.modelName,
+                    stoppedByException = true,
+                )
+                SolverAttemptMode.FALLBACK_BASIC_SCHEMA -> SolverStreamOutcome(
+                    text = compactJson,
+                    finishReason = FinishReason.STOP,
+                    modelUsed = mode.modelName,
+                )
+                else -> error("Unexpected retry mode: $mode")
+            }
+        }
+
+        val result = solver.solvePaperImage(testBitmap(), PreferredLanguage.ENGLISH).getOrThrow()
+        assertEquals(listOf(
+            SolverAttemptMode.PRIMARY_ADAPTIVE,
+            SolverAttemptMode.FALLBACK_MODEL_ADAPTIVE,
+            SolverAttemptMode.FALLBACK_BASIC_SCHEMA,
+        ), visitedModes)
+        assertEquals("x = 6", result.questions.single().finalAnswer)
+        assertTrue(result.usedModelFailover)
+        assertTrue(result.usedCompactFallbackSchema)
     }
 
     @Test
